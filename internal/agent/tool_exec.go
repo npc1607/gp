@@ -189,6 +189,7 @@ func executeSingleTool(
 			Context:    ctx,
 			AgentID:    a.id,
 			SessionID:  a.SessionID(),
+			CallID:     call.ID,
 			IsSubagent: a.IsSubagent(),
 			Cwd:        a.GetCwd(),
 			EventChan:  evCh,

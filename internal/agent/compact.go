@@ -370,6 +370,7 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 			if queryText != "" {
 				_, verbatimSet := classifyBranchEntries(branchEntries, linearEntries, windowIndices, maskedWindow, anchorID)
 				excludeSet := unionEntrySets(verbatimSet, ledgerSnap.SupersededEntryIDs())
+				excludeSet = unionEntrySets(excludeSet, metaToolEntryIDs(branchEntries, ""))
 				fixedTokens := meta.sysTokens + wsCfg.toolsTokens + meta.ledgerTokens + meta.msgsTokens
 				wsBudget := computeWorkingSetBudget(wsCfg, fixedTokens)
 

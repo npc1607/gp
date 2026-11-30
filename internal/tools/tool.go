@@ -14,6 +14,7 @@ type ToolContext struct {
 	context.Context
 	AgentID      string
 	SessionID    string
+	CallID       string
 	IsSubagent   bool
 	Cwd          string
 	Env          map[string]string

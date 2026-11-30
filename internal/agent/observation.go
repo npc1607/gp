@@ -262,7 +262,7 @@ type restoreObservationTool struct {
 func (t *restoreObservationTool) Name() string { return "restore_observation" }
 
 func (t *restoreObservationTool) Description() string {
-	return "按 call_id 从会话历史中按需还原被折叠的早期工具输出原文（支持 start_line/end_line 分页，单次最多返回 200 行）。"
+	return "按 call_id 从会话历史中按需还原被折叠的早期工具输出原文（支持 start_line/end_line 分页，单次最多返回 200 行）。当无法通过重读磁盘文件复现历史输出（如历史诊断、远端接口响应或一次性日志）时优先使用本工具。"
 }
 
 func (t *restoreObservationTool) InputSchema() json.RawMessage {

@@ -414,4 +414,10 @@ func TestResourceLoader_SkipsNestedReferencesAndUsesCatalogForLargeSkills(t *tes
 	if !strings.Contains(sp, "Progressive Disclosure active") {
 		t.Fatalf("expected Progressive Disclosure notice in system prompt")
 	}
+	if !strings.Contains(sp, "# Session Memory & Recall Policy") ||
+		!strings.Contains(sp, "search_context") ||
+		!strings.Contains(sp, "recall_entries") ||
+		!strings.Contains(sp, "~/.gp/gp.db") {
+		t.Fatalf("expected Session Memory & Recall Policy in system prompt, got:\n%s", sp)
+	}
 }

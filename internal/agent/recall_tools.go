@@ -27,7 +27,7 @@ type recallEntriesTool struct {
 func (t *recallEntriesTool) Name() string { return "recall_entries" }
 
 func (t *recallEntriesTool) Description() string {
-	return "按 entry_id 从当前会话的无损历史仓库（SessionTree / 存储）精确取回原始消息或工具调用记录，用于核对 ContextLedger 约束 provenance 出处或取回被压缩/替换的历史原文。"
+	return "按 entry_id 从当前会话的无损历史仓库（SessionTree / 存储）精确取回原始消息或工具调用记录，用于核对 ContextLedger 约束 provenance 出处、取回被压缩的早期原文（如用户贴过的凭证/参数/原话）或 search_context 命中条目的完整内容；禁止用 bash 读取 ~/.gp/gp.db 替代。"
 }
 
 func (t *recallEntriesTool) InputSchema() json.RawMessage {
@@ -149,7 +149,7 @@ type searchContextTool struct {
 func (t *searchContextTool) Name() string { return "search_context" }
 
 func (t *searchContextTool) Description() string {
-	return "基于混合图谱与语义检索（BM25 + Dense + PPR 实体扩散 + ACT-R + MMR），在当前会话完整分支历史（含已压缩或已折叠条目）中按相关性检索并定位历史 entry_id，返回精简预览；需查看逐字原文时再调用 recall_entries(entry_ids)。"
+	return "基于混合图谱与语义检索（BM25 + Dense + PPR 实体扩散 + ACT-R + MMR），在当前会话完整分支历史（含已压缩或已折叠条目）中按相关性检索并定位历史 entry_id，返回精简预览。当需要查找之前讨论过的内容、用户曾提供的凭证/配置/要求或非磁盘状态时，应优先调用本工具而非用 bash 查 ~/.gp/gp.db；需查看完整逐字原文时再调用 recall_entries(entry_ids)。"
 }
 
 func (t *searchContextTool) InputSchema() json.RawMessage {
@@ -177,7 +177,7 @@ func (t *searchContextTool) ReplayMode() tools.ReplayMode {
 	return tools.ReplaySafe
 }
 
-func (t *searchContextTool) Execute(_ *tools.ToolContext, rawArgs json.RawMessage) (*tools.ToolResult, error) {
+func (t *searchContextTool) Execute(toolCtx *tools.ToolContext, rawArgs json.RawMessage) (*tools.ToolResult, error) {
 	var args struct {
 		Query             string `json:"query"`
 		TopK              int    `json:"top_k"`
@@ -260,6 +260,11 @@ func (t *searchContextTool) Execute(_ *tools.ToolContext, rawArgs json.RawMessag
 	if !args.IncludeSuperseded && ledgerSnap != nil {
 		excludeSet = ledgerSnap.SupersededEntryIDs()
 	}
+	var currentCallID string
+	if toolCtx != nil {
+		currentCallID = toolCtx.CallID
+	}
+	excludeSet = unionEntrySets(excludeSet, metaToolEntryIDs(branchEntries, currentCallID))
 
 	res := t.agent.searchContextEntries(branchEntries, query, topK, excludeSet)
 	if len(res.Hits) == 0 {
@@ -290,6 +295,81 @@ func (t *searchContextTool) Execute(_ *tools.ToolContext, rawArgs json.RawMessag
 	}
 	b.WriteString("\n提示：如需查看以上任意条目的完整逐字原文，请调用 recall_entries(entry_ids=[...])。")
 	return &tools.ToolResult{Content: b.String()}, nil
+}
+
+func isSessionRecallToolName(name string) bool {
+	switch name {
+	case "search_context", "recall_entries", "restore_observation":
+		return true
+	default:
+		return false
+	}
+}
+
+// metaToolEntryIDs returns entry IDs that should be excluded from search_context and WorkingSet
+// to prevent self-hits on the active in-flight search_context turn and recursive hits on
+// historical search_context / recall_entries / restore_observation payloads.
+func metaToolEntryIDs(branchEntries []session.LinearEntry, currentCallID string) map[string]struct{} {
+	if len(branchEntries) == 0 {
+		return nil
+	}
+	metaCalls := make(map[string]string)
+	hasToolResult := make(map[string]bool)
+	for _, be := range branchEntries {
+		m := be.Message
+		switch m.Role {
+		case ai.RoleAssistant:
+			for _, tc := range m.ToolCalls {
+				if isSessionRecallToolName(tc.Function.Name) && tc.ID != "" {
+					metaCalls[tc.ID] = tc.Function.Name
+				}
+			}
+		case ai.RoleTool:
+			if m.ToolCallID != "" {
+				hasToolResult[m.ToolCallID] = true
+			}
+		}
+	}
+
+	var excluded map[string]struct{}
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if excluded == nil {
+			excluded = make(map[string]struct{})
+		}
+		excluded[id] = struct{}{}
+	}
+
+	for _, be := range branchEntries {
+		m := be.Message
+		switch m.Role {
+		case ai.RoleTool:
+			if metaCalls[m.ToolCallID] != "" || strings.HasPrefix(m.Content, "[search_context] ") {
+				add(be.EntryID)
+			}
+		case ai.RoleAssistant:
+			isCurrentSelf := false
+			allRecallCalls := len(m.ToolCalls) > 0
+			hasPendingSearch := false
+			for _, tc := range m.ToolCalls {
+				if currentCallID != "" && tc.ID == currentCallID {
+					isCurrentSelf = true
+				}
+				if !isSessionRecallToolName(tc.Function.Name) {
+					allRecallCalls = false
+				}
+				if tc.Function.Name == "search_context" && (tc.ID == "" || !hasToolResult[tc.ID]) {
+					hasPendingSearch = true
+				}
+			}
+			if isCurrentSelf || (currentCallID == "" && hasPendingSearch) || (strings.TrimSpace(m.Content) == "" && allRecallCalls) {
+				add(be.EntryID)
+			}
+		}
+	}
+	return excluded
 }
 
 func buildSearchPreview(rendered, query string, maxRunes int) string {

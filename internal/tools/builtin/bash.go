@@ -42,7 +42,7 @@ func (b *BashTool) Name() string {
 }
 
 func (b *BashTool) Description() string {
-	return "Execute a shell command with timeout and output capture."
+	return "Execute a shell command with timeout and output capture. Do NOT use bash (e.g. sqlite3, cat, grep) to read gp's internal session database (~/.gp/gp.db) to recover conversation history, tokens, or past outputs; use search_context, recall_entries, or restore_observation instead."
 }
 
 func (b *BashTool) InputSchema() json.RawMessage {

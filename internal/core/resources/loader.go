@@ -290,5 +290,11 @@ func (r *ResourceLoader) BuildSystemPrompt(basePrompt string) string {
 		}
 	}
 
+	sb.WriteString("# Session Memory & Recall Policy\n\n")
+	sb.WriteString("- To look up prior conversation messages, user-provided values/tokens, or non-disk state across compacted/masked history, ALWAYS use `search_context` followed by `recall_entries` for full verbatim text.\n")
+	sb.WriteString("- To inspect folded historical tool outputs that cannot be reproduced by re-reading files on disk, use `restore_observation(call_id)`.\n")
+	sb.WriteString("- Do NOT use `bash` (e.g. `sqlite3`, `cat`, `grep`) to query `~/.gp/gp.db` for current-session history or messages.\n")
+	sb.WriteString("- For external capabilities covered by `[Available Extensions]` or discoverable via `ext_discover`, ALWAYS prefer `ext_discover` / `ext_describe` / `ext_call` instead of invoking extension scripts or binaries directly via `bash`.\n")
+
 	return strings.TrimSpace(sb.String())
 }

@@ -938,3 +938,111 @@ func TestWorkingSet_LegacySnapshotWithoutSchemaV2RebuildsAndStaysFrozen(t *testi
 		t.Fatalf("expected identical rebuilt WorkingSet after cold reload")
 	}
 }
+
+func TestSearchContextTool_ExcludesSelfHitAndMetaRetrievalEntries(t *testing.T) {
+	reg := tools.NewRegistry()
+	_ = reg.Register(&dummyReplayTool{name: "read", mode: tools.ReplaySafe})
+
+	var capturedToolOutput string
+	prov := &mockProvider{
+		chatHandlers: []func(req *ai.ChatRequest) []ai.StreamChunk{
+			// Turn 1: batched call (read + search_context) simulating T3-like mixed turn.
+			func(req *ai.ChatRequest) []ai.StreamChunk {
+				return []ai.StreamChunk{
+					{
+						ToolCallDelta: &ai.ToolCall{
+							ID:   "call_batch_read",
+							Type: "function",
+							Function: ai.FunctionCall{
+								Name:      "read",
+								Arguments: json.RawMessage(`{"path":"go.mod"}`),
+							},
+						},
+					},
+					{
+						ToolCallDelta: &ai.ToolCall{
+							ID:   "call_live_search",
+							Type: "function",
+							Function: ai.FunctionCall{
+								Name:      "search_context",
+								Arguments: json.RawMessage(`{"query":"wonton lunch special","top_k":5}`),
+							},
+						},
+					},
+				}
+			},
+			// Turn 2: capture the search_context tool output from req.Messages and finish.
+			func(req *ai.ChatRequest) []ai.StreamChunk {
+				for _, m := range req.Messages {
+					if m.Role == ai.RoleTool && m.ToolCallID == "call_live_search" {
+						capturedToolOutput = m.Content
+					}
+				}
+				return []ai.StreamChunk{{DeltaText: "Found the original wonton lunch message."}}
+			},
+		},
+	}
+
+	ag := NewAgent("search-selfhit-test", "worker", prov, "claude-4-sonnet", reg)
+	st := ag.GetSessionTree()
+
+	// Original user message we want search_context to surface.
+	eOrig := st.AppendMessage(ai.NewUserMessage("I had wonton soup for lunch today (wonton lunch special)."))
+	eOther := st.AppendMessage(ai.NewAssistantMessage("Wonton soup sounds great! Pork or shrimp filling?", ""))
+
+	// Historical meta-retrieval turns that also mention "wonton lunch special" and could cause recursive hits.
+	eHistSearchAsst := st.AppendMessage(ai.Message{
+		Role: ai.RoleAssistant,
+		ToolCalls: []ai.ToolCall{{
+			ID:       "call_old_search",
+			Type:     "function",
+			Function: ai.FunctionCall{Name: "search_context", Arguments: json.RawMessage(`{"query":"wonton lunch special"}`)},
+		}},
+	})
+	eHistSearchTool := st.AppendMessage(ai.Message{
+		Role:       ai.RoleTool,
+		ToolCallID: "call_old_search",
+		Content:    "[search_context] query=\"wonton lunch special\" hits=1\n\n1. [user#" + eOrig.ID + "]\nwonton lunch special",
+	})
+	eHistRecallAsst := st.AppendMessage(ai.Message{
+		Role: ai.RoleAssistant,
+		ToolCalls: []ai.ToolCall{{
+			ID:       "call_old_recall",
+			Type:     "function",
+			Function: ai.FunctionCall{Name: "recall_entries", Arguments: json.RawMessage(fmt.Sprintf(`{"entry_ids":[%q]}`, eOrig.ID))},
+		}},
+	})
+	eHistRecallTool := st.AppendMessage(ai.Message{
+		Role:       ai.RoleTool,
+		ToolCallID: "call_old_recall",
+		Content:    fmt.Sprintf("=== [user#%s] ===\nI had wonton soup for lunch today (wonton lunch special).", eOrig.ID),
+	})
+
+	out, err := RunLoop(context.Background(), ag, "What did I eat for lunch?")
+	if err != nil || out == "" {
+		t.Fatalf("RunLoop failed: err=%v out=%q", err, out)
+	}
+	if !strings.Contains(capturedToolOutput, eOrig.ID) && !strings.Contains(capturedToolOutput, eOther.ID) {
+		t.Fatalf("expected original entries in search_context output, got:\n%s", capturedToolOutput)
+	}
+	if !strings.Contains(capturedToolOutput, eOrig.ID) {
+		t.Fatalf("expected original user entry %s to be returned, got:\n%s", eOrig.ID, capturedToolOutput)
+	}
+
+	// Verify none of the meta/self entries were returned as hits (note eOrig.ID appears in eOrig's header;
+	// check meta entry IDs and ensure the live assistant message containing call_live_search is absent).
+	for _, forbiddenID := range []string{eHistSearchAsst.ID, eHistSearchTool.ID, eHistRecallAsst.ID, eHistRecallTool.ID} {
+		if strings.Contains(capturedToolOutput, "#"+forbiddenID) {
+			t.Fatalf("search_context output must exclude historical meta entry %s, got:\n%s", forbiddenID, capturedToolOutput)
+		}
+	}
+	for _, be := range st.GetBranchEntries() {
+		if be.Message.Role == ai.RoleAssistant {
+			for _, tc := range be.Message.ToolCalls {
+				if tc.ID == "call_live_search" && strings.Contains(capturedToolOutput, "#"+be.EntryID) {
+					t.Fatalf("search_context output must exclude self-hit assistant entry %s, got:\n%s", be.EntryID, capturedToolOutput)
+				}
+			}
+		}
+	}
+}
