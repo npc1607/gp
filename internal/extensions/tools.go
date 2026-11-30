@@ -10,15 +10,27 @@ import (
 	"gp/internal/tools"
 )
 
-// RegisterTools 向 gp 标准 tools.Registry 注册静态不变的双元工具 ext_describe 与 ext_call
+// RegisterTools 向 gp 标准 tools.Registry 注册静态不变的扩展元工具 ext_discover / ext_describe / ext_call
 func RegisterTools(reg *tools.Registry, extReg *Registry) error {
-	return RegisterFilteredTools(reg, extReg, true, true)
+	return RegisterToolsFiltered(reg, extReg, true, true, true)
 }
 
-// RegisterFilteredTools 按白名单细粒度注册 ext_describe 与 ext_call
+// RegisterFilteredTools 按白名单细粒度注册扩展元工具（allowDescribe 同时控制 ext_discover 与 ext_describe）
 func RegisterFilteredTools(reg *tools.Registry, extReg *Registry, allowDescribe, allowCall bool) error {
+	return RegisterToolsFiltered(reg, extReg, allowDescribe, allowDescribe, allowCall)
+}
+
+// RegisterToolsFiltered 按细粒度白名单注册 ext_discover、ext_describe 与 ext_call
+func RegisterToolsFiltered(reg *tools.Registry, extReg *Registry, allowDiscover, allowDescribe, allowCall bool) error {
 	if reg == nil || extReg == nil {
 		return nil
+	}
+	if allowDiscover {
+		if _, exists := reg.Get("ext_discover"); !exists {
+			if err := reg.Register(&ExtDiscoverTool{registry: extReg}); err != nil {
+				return err
+			}
+		}
 	}
 	if allowDescribe {
 		if _, exists := reg.Get("ext_describe"); !exists {
@@ -35,6 +47,70 @@ func RegisterFilteredTools(reg *tools.Registry, extReg *Registry, allowDescribe,
 		}
 	}
 	return nil
+}
+
+// ExtDiscoverTool Stage 0.5 跨扩展混合语义检索工具：当意图模糊或扩展被目录预算折叠时，按自然语言意图召回匹配的扩展与动作
+type ExtDiscoverTool struct {
+	registry *Registry
+}
+
+var _ tools.ReplayableTool = (*ExtDiscoverTool)(nil)
+
+func (t *ExtDiscoverTool) Name() string { return "ext_discover" }
+
+func (t *ExtDiscoverTool) Description() string {
+	return "Semantically discover relevant external extensions and their best-matching actions by natural-language intent (reuses hybrid BM25 + dense + entity retrieval across all registered extensions, including those omitted from the directory)."
+}
+
+func (t *ExtDiscoverTool) ReplayMode() tools.ReplayMode { return tools.ReplaySafe }
+
+func (t *ExtDiscoverTool) InputSchema() json.RawMessage {
+	return json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"intent": {
+				"type": "string",
+				"description": "Natural-language description of the capability or task you want to perform"
+			},
+			"limit": {
+				"type": "integer",
+				"description": "Max number of matching extensions to return (default: 5, max: 12)"
+			}
+		},
+		"required": ["intent"]
+	}`)
+}
+
+func (t *ExtDiscoverTool) Execute(ctx *tools.ToolContext, rawArgs json.RawMessage) (*tools.ToolResult, error) {
+	var args struct {
+		Intent string `json:"intent"`
+		Limit  int    `json:"limit"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return &tools.ToolResult{
+			Content: formatCodedError(ErrInvalidArgs, fmt.Sprintf("invalid ext_discover arguments: %v", err)),
+			IsError: true,
+		}, nil
+	}
+	if strings.TrimSpace(args.Intent) == "" {
+		return &tools.ToolResult{
+			Content: formatCodedError(ErrInvalidArgs, "missing required field: intent"),
+			IsError: true,
+		}, nil
+	}
+	reqCtx := context.Background()
+	isSubagent := false
+	if ctx != nil {
+		if ctx.Context != nil {
+			reqCtx = ctx.Context
+		}
+		isSubagent = ctx.IsSubagent
+	}
+	out, isErr := t.registry.DiscoverByIntent(reqCtx, args.Intent, args.Limit, isSubagent)
+	return &tools.ToolResult{
+		Content: out,
+		IsError: isErr,
+	}, nil
 }
 
 // ExtDescribeTool Stage 1 元工具：按需加载扩展使用指南与 BM25 检索后的动作 Schema

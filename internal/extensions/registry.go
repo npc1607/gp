@@ -49,7 +49,11 @@ type managedExtension struct {
 	actions      []ActionDef
 	actionsReady bool
 	bm25         *retrieval.BM25
+	actionVecs   [][]float32
+	actionEnts   []map[string]struct{}
 }
+
+var extEmbedder = retrieval.NewHashNGramEmbedder(128)
 
 // Registry 统一外部能力注册中心：管理发现、BM25 动作索引、执行治理、热重载与空闲进程回收
 type Registry struct {
@@ -110,6 +114,34 @@ func (r *Registry) SetAllowDestructive(allow bool) {
 	r.mu.Lock()
 	r.allowDestructive = allow
 	r.mu.Unlock()
+}
+
+func (r *Registry) AllowDestructive() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.allowDestructive
+}
+
+// ResolveActionRisk returns the effective RiskLevel of extName.actionName if discovered.
+func (r *Registry) ResolveActionRisk(ctx context.Context, extName, actionName string) (RiskLevel, bool) {
+	r.mu.RLock()
+	me, ok := r.exts[strings.TrimSpace(extName)]
+	allow := ok && me != nil && me.enabled && me.loadError == ""
+	r.mu.RUnlock()
+	if !allow {
+		return "", false
+	}
+	defs, err := me.ensureActions(ctx)
+	if err != nil {
+		return "", false
+	}
+	target := strings.TrimSpace(actionName)
+	for _, d := range defs {
+		if d.Name == target {
+			return d.Risk, true
+		}
+	}
+	return "", false
 }
 
 // Reload 使用当前 opts 重新扫描目录与配置，热更新扩展并安全关闭旧适配器
@@ -189,15 +221,72 @@ func (me *managedExtension) setActions(defs []ActionDef) {
 	me.actions = defs
 	me.actionsReady = true
 	idx := retrieval.NewBM25()
-	triggers := ""
-	if me.spec != nil && len(me.spec.Triggers) > 0 {
-		triggers = " " + strings.Join(me.spec.Triggers, " ")
-	}
+	vecs := make([][]float32, 0, len(defs))
+	entSets := make([]map[string]struct{}, 0, len(defs))
 	for _, d := range defs {
-		doc := d.Name + " " + d.Description + " " + strings.Join(d.Tags, " ") + triggers + " " + string(d.InputSchema)
+		doc := d.Name + " " + d.Description + " " + strings.Join(d.Tags, " ") + " " + string(d.InputSchema)
 		idx.AddDoc(doc)
+		vecs = append(vecs, extEmbedder.Embed(doc))
+		ents := retrieval.ExtractTextEntities(doc)
+		eSet := make(map[string]struct{}, len(ents))
+		for _, e := range ents {
+			eSet[e] = struct{}{}
+		}
+		entSets = append(entSets, eSet)
 	}
 	me.bm25 = idx
+	me.actionVecs = vecs
+	me.actionEnts = entSets
+}
+
+func hybridScoreDocs(bm25 *retrieval.BM25, vecs [][]float32, entSets []map[string]struct{}, query string) []float64 {
+	n := len(vecs)
+	if n == 0 || strings.TrimSpace(query) == "" {
+		return make([]float64, n)
+	}
+	qVec := extEmbedder.Embed(query)
+	denseRaw := make([]float64, n)
+	for i := 0; i < n; i++ {
+		denseRaw[i] = math.Max(0, retrieval.Cosine(qVec, vecs[i]))
+	}
+	denseNorm := retrieval.NormalizeMinMax(denseRaw)
+
+	bm25Raw := make([]float64, n)
+	if bm25 != nil {
+		bm25Raw = bm25.Score(query)
+	}
+	bm25Norm := retrieval.NormalizeMinMax(bm25Raw)
+
+	qEnts := retrieval.ExtractTextEntities(query)
+	entRaw := make([]float64, n)
+	if len(qEnts) > 0 {
+		for i := 0; i < n; i++ {
+			hits := 0
+			for _, qe := range qEnts {
+				if _, ok := entSets[i][qe]; ok {
+					hits++
+				}
+			}
+			if hits > 0 {
+				entRaw[i] = float64(hits) / float64(len(qEnts))
+			}
+		}
+	}
+	entNorm := retrieval.NormalizeMinMax(entRaw)
+
+	rrf := retrieval.WeightedRRF([][]float64{denseNorm, bm25Norm, entNorm}, []float64{0.35, 0.45, 0.20}, 15.0)
+	out := make([]float64, n)
+	for i := 0; i < n; i++ {
+		if bm25Raw[i] <= 0 && entRaw[i] <= 0 && denseRaw[i] < 0.25 {
+			continue
+		}
+		base := 0.35*denseRaw[i] + 0.45*bm25Norm[i] + 0.20*entNorm[i]
+		if len(rrf) == n {
+			base = 0.50*base + 0.50*rrf[i]
+		}
+		out[i] = base
+	}
+	return out
 }
 
 func (me *managedExtension) ensureActions(ctx context.Context) ([]ActionDef, error) {
@@ -245,7 +334,7 @@ func (r *Registry) RenderDirectoryPrompt() string {
 			summary = "guide-only"
 		case len(acts) == 0 && (me.spec.Adapter.Type == "mcp" || me.spec.Adapter.Type == "openapi"):
 			summary = "lazy-indexed; call ext_describe"
-		case len(acts) <= 6:
+		case len(acts) <= 12:
 			names := make([]string, 0, len(acts))
 			for _, a := range acts {
 				names = append(names, a.Name)
@@ -254,7 +343,11 @@ func (r *Registry) RenderDirectoryPrompt() string {
 		default:
 			summary = fmt.Sprintf("%d actions indexed; call ext_describe with query", len(acts))
 		}
-		line := fmt.Sprintf("- %s [%s]: %s (%s)", me.spec.Name, me.spec.Adapter.Type, me.spec.Description, summary)
+		descPart := me.spec.Description
+		if uw := strings.TrimSpace(me.spec.UseWhen); uw != "" {
+			descPart = fmt.Sprintf("%s | use_when: %s", descPart, uw)
+		}
+		line := fmt.Sprintf("- %s [%s]: %s (%s)", me.spec.Name, me.spec.Adapter.Type, descPart, summary)
 		if totalBytes+len(line) > maxDirBytes {
 			omitted++
 			continue
@@ -272,13 +365,145 @@ func (r *Registry) RenderDirectoryPrompt() string {
 		sb.WriteByte('\n')
 	}
 	if omitted > 0 {
-		fmt.Fprintf(&sb, "- ... (%d more extensions omitted for token budget; run /ext to inspect)\n", omitted)
+		fmt.Fprintf(&sb, "- ... (%d more extensions omitted for token budget; call `ext_discover(intent)` to search all extensions)\n", omitted)
 	}
-	sb.WriteString("Workflow: Call `ext_describe(extension, query?)` before using an unfamiliar extension to inspect its guide and action schemas, then invoke via `ext_call(extension, action, args)`.")
+	sb.WriteString("Workflow: Prefer registered extensions over bash for covered domains. Use `ext_discover(intent)` when unsure which extension/action fits (or to search omitted extensions), `ext_describe(extension, query?)` before unfamiliar calls, and `ext_call(extension, action, args)` to execute.")
 	return sb.String()
 }
 
-// Describe 按需返回扩展的 GUIDE.md 与经 BM25 检索/裁剪后的动作 Schema
+// DiscoverByIntent 使用混合语义检索（BM25 + Dense 向量 + 实体匹配 + RRF）跨全部已启用扩展按意图召回匹配能力
+func (r *Registry) DiscoverByIntent(_ context.Context, intent string, limit int, isSubagent bool) (string, bool) {
+	q := strings.TrimSpace(intent)
+	if q == "" {
+		return formatCodedError(ErrInvalidArgs, "missing required field: intent"), true
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	if limit > 12 {
+		limit = 12
+	}
+
+	r.mu.RLock()
+	candidates := make([]*managedExtension, 0, len(r.order))
+	for _, name := range r.order {
+		me := r.exts[name]
+		if me == nil || !me.enabled || me.loadError != "" {
+			continue
+		}
+		if isSubagent && me.spec.EffectiveSubagentPolicy() == "deny" {
+			continue
+		}
+		candidates = append(candidates, me)
+	}
+	r.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		return "当前没有可用的已启用扩展。", false
+	}
+
+	idx := retrieval.NewBM25()
+	vecs := make([][]float32, 0, len(candidates))
+	entSets := make([]map[string]struct{}, 0, len(candidates))
+	for _, me := range candidates {
+		var docB strings.Builder
+		docB.WriteString(me.spec.Name)
+		docB.WriteByte(' ')
+		docB.WriteString(me.spec.Description)
+		if uw := strings.TrimSpace(me.spec.UseWhen); uw != "" {
+			docB.WriteByte(' ')
+			docB.WriteString(uw)
+		}
+		if g := strings.TrimSpace(me.spec.GuideText); g != "" {
+			docB.WriteByte(' ')
+			docB.WriteString(truncateUTF8Bytes(g, 800))
+		}
+		me.actionsMu.RLock()
+		for _, a := range me.actions {
+			docB.WriteByte(' ')
+			docB.WriteString(a.Name)
+			docB.WriteByte(' ')
+			docB.WriteString(a.Description)
+			if len(a.Tags) > 0 {
+				docB.WriteByte(' ')
+				docB.WriteString(strings.Join(a.Tags, " "))
+			}
+		}
+		me.actionsMu.RUnlock()
+
+		doc := docB.String()
+		idx.AddDoc(doc)
+		vecs = append(vecs, extEmbedder.Embed(doc))
+		ents := retrieval.ExtractTextEntities(doc)
+		eSet := make(map[string]struct{}, len(ents))
+		for _, e := range ents {
+			eSet[e] = struct{}{}
+		}
+		entSets = append(entSets, eSet)
+	}
+
+	scores := hybridScoreDocs(idx, vecs, entSets, q)
+	lowQ := strings.ToLower(q)
+	type scoredExt struct {
+		orderIdx int
+		me       *managedExtension
+		score    float64
+	}
+	ranked := make([]scoredExt, 0, len(candidates))
+	for i, me := range candidates {
+		sc := scores[i]
+		if strings.Contains(lowQ, strings.ToLower(me.spec.Name)) {
+			sc += 0.5
+		}
+		ranked = append(ranked, scoredExt{orderIdx: i, me: me, score: sc})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score == ranked[j].score {
+			return ranked[i].orderIdx < ranked[j].orderIdx
+		}
+		return ranked[i].score > ranked[j].score
+	})
+
+	var hits []scoredExt
+	for _, item := range ranked {
+		if item.score <= 0 {
+			continue
+		}
+		hits = append(hits, item)
+		if len(hits) >= limit {
+			break
+		}
+	}
+	if len(hits) == 0 {
+		return fmt.Sprintf("未检索到与意图 %q 匹配的已注册扩展。", q), false
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[ext_discover] intent=%q matches=%d\n", q, len(hits))
+	for i, h := range hits {
+		spec := h.me.spec
+		fmt.Fprintf(&sb, "\n%d. **%s** [%s] (score=%.3f)\n   %s\n", i+1, spec.Name, spec.Adapter.Type, h.score, spec.Description)
+		if uw := strings.TrimSpace(spec.UseWhen); uw != "" {
+			fmt.Fprintf(&sb, "   use_when: %s\n", uw)
+		}
+		if aw := strings.TrimSpace(spec.AvoidWhen); aw != "" {
+			fmt.Fprintf(&sb, "   avoid_when: %s\n", aw)
+		}
+		topActs := h.me.searchActions(q, 3)
+		if len(topActs) > 0 {
+			sb.WriteString("   top_actions:\n")
+			for _, a := range topActs {
+				fmt.Fprintf(&sb, "   - `%s` (risk=%s): %s\n", a.Name, a.Risk, a.Description)
+			}
+		} else if spec.Adapter.Type == "mcp" || spec.Adapter.Type == "openapi" {
+			sb.WriteString("   top_actions: (lazy-indexed; call ext_describe to inspect actions)\n")
+		}
+	}
+	sb.WriteString("\nNext: Call `ext_describe(extension, query?)` to view full parameter schemas & guide, then invoke via `ext_call`.")
+	return sb.String(), false
+}
+
+// Describe 按需返回扩展的 GUIDE.md 与经混合语义检索/裁剪后的动作 Schema
 func (r *Registry) Describe(ctx context.Context, extName, query string, includeGuide bool, limit int) (string, bool) {
 	return r.DescribeForCaller(ctx, extName, query, includeGuide, limit, false)
 }
@@ -323,8 +548,11 @@ func (r *Registry) DescribeForCaller(ctx context.Context, extName, query string,
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Extension: %s (%s)\n%s\n", me.spec.Name, me.spec.Adapter.Type, me.spec.Description)
-	if len(me.spec.Triggers) > 0 {
-		fmt.Fprintf(&sb, "Triggers: %s\n", strings.Join(me.spec.Triggers, ", "))
+	if uw := strings.TrimSpace(me.spec.UseWhen); uw != "" {
+		fmt.Fprintf(&sb, "Use when: %s\n", uw)
+	}
+	if aw := strings.TrimSpace(me.spec.AvoidWhen); aw != "" {
+		fmt.Fprintf(&sb, "Avoid when: %s\n", aw)
 	}
 
 	if includeGuide && strings.TrimSpace(me.spec.GuideText) != "" {
@@ -371,7 +599,7 @@ func (me *managedExtension) searchActions(query string, limit int) []ActionDef {
 		}
 		return append([]ActionDef(nil), me.actions[:limit]...)
 	}
-	scores := me.bm25.Score(query)
+	scores := hybridScoreDocs(me.bm25, me.actionVecs, me.actionEnts, query)
 	type scored struct {
 		idx   int
 		score float64
@@ -384,9 +612,9 @@ func (me *managedExtension) searchActions(query string, limit int) []ActionDef {
 			sc = scores[i]
 		}
 		if strings.Contains(strings.ToLower(a.Name), lowQ) {
-			sc += 5.0
+			sc += 1.0
 		} else if strings.Contains(strings.ToLower(a.Description), lowQ) {
-			sc += 2.0
+			sc += 0.35
 		}
 		items = append(items, scored{idx: i, score: sc})
 	}

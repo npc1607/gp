@@ -27,6 +27,7 @@ import (
 	"gp/internal/core/settings"
 	"gp/internal/core/storage"
 	"gp/internal/core/storage/sqlite"
+	"gp/internal/extensions"
 	"gp/internal/extensions/js"
 	"gp/internal/mcp"
 	"gp/internal/modes/subagent"
@@ -670,6 +671,43 @@ func (s *Server) handleRun(ctx context.Context, emit func(Event), req Request) {
 		caller.SenderID = req.Metadata["sender_id"]
 	}
 
+	var extDirs, disabledExts []string
+	var allowDestructive bool
+	if cfg != nil {
+		extDirs = append([]string(nil), cfg.ExtensionDirs...)
+		disabledExts = append([]string(nil), cfg.DisabledExtensions...)
+		allowDestructive = cfg.ExtensionAllowDestructive
+	}
+	extReg := extensions.NewRegistry(extensions.RegistryConfig{
+		Load: extensions.LoadOptions{
+			Cwd:                cwd,
+			HomeDir:            homeDir,
+			ExtraDirs:          extDirs,
+			DisabledExtensions: disabledExts,
+		},
+		AuthStore:        authStore,
+		AllowDestructive: allowDestructive,
+		ConfirmFn: func(confirmCtx context.Context, extName, actionName string, args map[string]any) (bool, error) {
+			if !caller.AllowApproval {
+				return false, nil
+			}
+			argsJSON, _ := json.Marshal(map[string]any{
+				"extension": extName,
+				"action":    actionName,
+				"args":      args,
+			})
+			return s.requestApproval(confirmCtx, req.ID, emit, "ext_call", fmt.Sprintf("执行高危扩展动作 %s.%s", extName, actionName), argsJSON)
+		},
+	})
+	defer extReg.CloseAll()
+
+	if len(extReg.ListStatus()) > 0 {
+		allowExtDiscover := allowlistIncludes(allowlist, "ext_discover")
+		allowExtDescribe := allowlistIncludes(allowlist, "ext_describe")
+		allowExtCall := allowlistIncludes(allowlist, "ext_call")
+		_ = extensions.RegisterToolsFiltered(reg, extReg, allowExtDiscover, allowExtDescribe, allowExtCall)
+	}
+
 	reg = applyToolPolicy(reg, policy)
 	if allowlistIncludes(policy.Tools, "ask_user_question") {
 		replaced := tools.NewRegistry()
@@ -711,6 +749,7 @@ func (s *Server) handleRun(ctx context.Context, emit func(Event), req Request) {
 		emit:          emit,
 		cache:         s.auditCache,
 		approvedCache: s.approvedCache,
+		extReg:        extReg,
 		requestApproval: func(apCtx context.Context, toolName, reason string, rawArgs json.RawMessage) (bool, error) {
 			return s.requestApproval(apCtx, req.ID, emit, toolName, reason, rawArgs)
 		},
@@ -753,8 +792,19 @@ func (s *Server) handleRun(ctx context.Context, emit func(Event), req Request) {
 		resLoader.SetDisabledSkills(cfg.DisabledSkills)
 		resLoader.SetUnregisteredSkills(cfg.UnregisteredSkills)
 	}
-	if sysPrompt := resLoader.BuildSystemPrompt(cfg.SystemPrompt); sysPrompt != "" {
-		ag.SetSystemPrompt(sysPrompt)
+	baseSysPrompt := ""
+	if cfg != nil {
+		baseSysPrompt = cfg.SystemPrompt
+	}
+	var sysParts []string
+	if sysPrompt := strings.TrimSpace(resLoader.BuildSystemPrompt(baseSysPrompt)); sysPrompt != "" {
+		sysParts = append(sysParts, sysPrompt)
+	}
+	if extDir := strings.TrimSpace(extReg.RenderDirectoryPrompt()); extDir != "" {
+		sysParts = append(sysParts, extDir)
+	}
+	if len(sysParts) > 0 {
+		ag.SetSystemPrompt(strings.Join(sysParts, "\n\n"))
 	}
 
 	if store := s.ensureStore(); store != nil {

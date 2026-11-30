@@ -13,6 +13,7 @@ import (
 
 	"gp/internal/agent"
 	"gp/internal/ai"
+	"gp/internal/extensions"
 	"gp/internal/tools"
 )
 
@@ -88,6 +89,7 @@ type riskGuard struct {
 	emit            func(Event)
 	cache           *auditCache
 	approvedCache   *auditCache
+	extReg          *extensions.Registry
 	requestApproval func(ctx context.Context, toolName, reason string, rawArgs json.RawMessage) (bool, error)
 }
 
@@ -121,7 +123,7 @@ func wrapRegistryWithRiskGuard(reg *tools.Registry, guard *riskGuard) *tools.Reg
 func isSensitiveTool(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "subagent", "ask_peer_agent", "restore_observation", "recall_entries", "ask_user_question", "feishu_send_message", "mcp__feishu__feishu_send_message":
+	case "subagent", "ask_peer_agent", "restore_observation", "recall_entries", "search_context", "ext_discover", "ext_describe", "ask_user_question", "feishu_send_message", "mcp__feishu__feishu_send_message":
 		return false
 	case "bash", "write", "edit", "read", "grep", "find", "ls", "codemode":
 		return true
@@ -472,9 +474,30 @@ func (g *riskGuard) allowAgentDirFastPass() bool {
 	return g.effectiveBashMode() == "full"
 }
 
+func (g *riskGuard) resolveExtCallRisk(rawArgs json.RawMessage) (extensions.RiskLevel, bool) {
+	if g == nil || g.extReg == nil {
+		return "", false
+	}
+	var args struct {
+		Extension string `json:"extension"`
+		Action    string `json:"action"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return "", false
+	}
+	return g.extReg.ResolveActionRisk(context.Background(), args.Extension, args.Action)
+}
+
 // shouldSkipCheck fast-passes strictly read-only commands inside workDir and operations confined to temporary directories.
 func (g *riskGuard) shouldSkipCheck(toolName string, rawArgs json.RawMessage, workDir string) bool {
 	lower := strings.ToLower(strings.TrimSpace(toolName))
+
+	if lower == "ext_call" {
+		if risk, ok := g.resolveExtCallRisk(rawArgs); ok && risk == extensions.RiskRead {
+			return true
+		}
+		return false
+	}
 
 	if strings.HasPrefix(lower, "mcp__") {
 		if hasRule, allowed := g.mcpCapabilityDecision(lower); hasRule {
@@ -946,6 +969,34 @@ func matchCapabilityCommand(cmd string, fields []string, workDir string, allow [
 
 func (g *riskGuard) staticVerdict(toolName string, rawArgs json.RawMessage, workDir string) (*riskVerdict, bool) {
 	lowerTool := strings.ToLower(strings.TrimSpace(toolName))
+
+	if lowerTool == "ext_call" {
+		if risk, ok := g.resolveExtCallRisk(rawArgs); ok {
+			if g.policy.AllowWrite != nil && !*g.policy.AllowWrite && risk != extensions.RiskRead {
+				return &riskVerdict{
+					RiskLevel:  "high",
+					Allow:      false,
+					CanApprove: false,
+					Reason:     "当前角色已禁用写入/变更操作，禁止执行非只读扩展动作",
+				}, true
+			}
+			if risk == extensions.RiskDestructive {
+				if g.caller.AllowApproval || (g.extReg != nil && g.extReg.AllowDestructive()) {
+					return &riskVerdict{
+						RiskLevel: "low",
+						Allow:     true,
+						Reason:    "高危扩展动作由扩展治理网关执行二次确认",
+					}, true
+				}
+				return &riskVerdict{
+					RiskLevel:  "high",
+					Allow:      false,
+					CanApprove: false,
+					Reason:     "当前调用方无高危操作审批权限，禁止执行 destructive 扩展动作",
+				}, true
+			}
+		}
+	}
 
 	if strings.HasPrefix(lowerTool, "mcp__") {
 		if hasRule, allowed := g.mcpCapabilityDecision(lowerTool); hasRule {

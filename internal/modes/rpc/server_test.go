@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gp/internal/ai"
@@ -364,5 +366,160 @@ func TestServerActiveSessionPersistsAcrossRestart(t *testing.T) {
 	stat3 := exchangeOne(srv3, Request{ID: "6", Op: OpContextStats, SessionID: "chat_p"})
 	if stat3.ContextStats == nil || stat3.ContextStats.SessionID != "chat_p" {
 		t.Fatalf("expected restarted server after /resume to resolve to 'chat_p', got %+v", stat3.ContextStats)
+	}
+}
+
+type scriptedRPCProvider struct {
+	step     int
+	requests []*ai.ChatRequest
+}
+
+func (p *scriptedRPCProvider) Name() string { return "scripted" }
+func (p *scriptedRPCProvider) StreamChat(_ context.Context, req *ai.ChatRequest) (<-chan ai.StreamChunk, error) {
+	p.requests = append(p.requests, req)
+	step := p.step
+	p.step++
+	ch := make(chan ai.StreamChunk, 4)
+	go func() {
+		defer close(ch)
+		switch step {
+		case 0:
+			ch <- ai.StreamChunk{
+				ToolCallDelta: &ai.ToolCall{
+					ID:   "call_ext_desc_1",
+					Type: "function",
+					Function: ai.FunctionCall{
+						Name:      "ext_describe",
+						Arguments: json.RawMessage(`{"extension":"demo-logs"}`),
+					},
+				},
+			}
+		case 1:
+			ch <- ai.StreamChunk{
+				ToolCallDelta: &ai.ToolCall{
+					ID:   "call_ext_call_1",
+					Type: "function",
+					Function: ai.FunctionCall{
+						Name:      "ext_call",
+						Arguments: json.RawMessage(`{"extension":"demo-logs","action":"latest","args":{"env":"dev"}}`),
+					},
+				},
+			}
+		default:
+			ch <- ai.StreamChunk{DeltaText: "ext ok"}
+			ch <- ai.StreamChunk{FinishReason: "stop"}
+		}
+	}()
+	return ch, nil
+}
+
+func TestServerAGP_LoadsExtensionsAndExecutesExtCall(t *testing.T) {
+	homeDir := t.TempDir()
+	cwdDir := t.TempDir()
+	extDir := filepath.Join(homeDir, ".gp", "extensions", "demo-logs")
+	scriptsDir := filepath.Join(extDir, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatalf("mkdir scripts: %v", err)
+	}
+
+	scriptPath := filepath.Join(scriptsDir, "run.sh")
+	scriptBody := "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true,\"content\":\"latest dev log line\",\"data\":{\"count\":1}}'\n"
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "GUIDE.md"), []byte("# Demo Logs Guide\nUse latest for recent logs.\n"), 0o644); err != nil {
+		t.Fatalf("write GUIDE.md: %v", err)
+	}
+	manifest := `api_version: gp.ext/v1
+name: demo-logs
+version: "0.1.0"
+description: "Query demo service logs"
+use_when: "checking recent service logs or error traces"
+guide: GUIDE.md
+enabled: true
+governance:
+  default_risk: read
+adapter:
+  type: script
+  exec: ./scripts/run.sh
+  interpreter: /bin/sh
+actions:
+  - name: latest
+    description: "Fetch latest logs"
+    risk: read
+    params:
+      env: { type: string, default: dev }
+`
+	if err := os.WriteFile(filepath.Join(extDir, "extension.yaml"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("write extension.yaml: %v", err)
+	}
+
+	cfg := settings.DefaultSettings()
+	prov := &scriptedRPCProvider{}
+	srv := NewServer(RunnerOptions{
+		ModelName: "mock/test-model",
+		Provider:  prov,
+		Settings:  &cfg,
+		HomeDir:   homeDir,
+		Cwd:       cwdDir,
+	})
+	defer func() { _ = srv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	go func() { _ = srv.serveStream(ctx, serverConn, serverConn) }()
+
+	b, _ := json.Marshal(Request{ID: "ext_1", Op: OpRun, SessionID: "chat_ext", Prompt: "check demo logs"})
+	if _, err := clientConn.Write(append(b, '\n')); err != nil {
+		t.Fatalf("write req: %v", err)
+	}
+
+	scanner := bufio.NewScanner(clientConn)
+	var finalText string
+	for scanner.Scan() {
+		var ev Event
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			t.Fatalf("unmarshal event: %v", err)
+		}
+		if ev.Event == EventError {
+			t.Fatalf("unexpected error event: %+v", ev)
+		}
+		if ev.Event == EventFinal {
+			finalText = ev.Text
+			break
+		}
+	}
+	if finalText != "ext ok" {
+		t.Fatalf("expected finalText='ext ok', got %q", finalText)
+	}
+	// Strictly 3 main-agent requests (turn 0 ext_describe, turn 1 ext_call, turn 2 final):
+	// confirms neither ext_describe nor read-risk ext_call triggered an extra risk_guard subagent LLM call.
+	if len(prov.requests) != 3 {
+		t.Fatalf("expected 3 provider requests (no extra risk_guard call), got %d", len(prov.requests))
+	}
+	firstReq := prov.requests[0]
+	if len(firstReq.Messages) == 0 || !strings.Contains(firstReq.Messages[0].Content, "demo-logs") || !strings.Contains(firstReq.Messages[0].Content, "use_when:") {
+		t.Fatalf("expected system prompt to include extension directory with demo-logs and use_when, got: %+v", firstReq.Messages[0].Content)
+	}
+	toolDefsBytes, _ := json.Marshal(firstReq.Tools)
+	if !strings.Contains(string(toolDefsBytes), `"ext_discover"`) || !strings.Contains(string(toolDefsBytes), `"ext_describe"`) || !strings.Contains(string(toolDefsBytes), `"ext_call"`) {
+		t.Fatalf("expected ext_discover, ext_describe, and ext_call in registered tools, got: %s", string(toolDefsBytes))
+	}
+
+	var sawDescribeResult, sawCallResult bool
+	for _, m := range prov.requests[2].Messages {
+		if m.Role == ai.RoleTool && m.ToolCallID == "call_ext_desc_1" && strings.Contains(m.Content, "Use latest for recent logs") {
+			sawDescribeResult = true
+		}
+		if m.Role == ai.RoleTool && m.ToolCallID == "call_ext_call_1" && strings.Contains(m.Content, "latest dev log line") {
+			sawCallResult = true
+		}
+	}
+	if !sawDescribeResult || !sawCallResult {
+		t.Fatalf("expected both ext_describe and ext_call outputs in conversation, desc=%v call=%v", sawDescribeResult, sawCallResult)
 	}
 }

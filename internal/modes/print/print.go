@@ -17,6 +17,7 @@ import (
 	"gp/internal/core/settings"
 	"gp/internal/core/storage"
 	"gp/internal/core/storage/sqlite"
+	"gp/internal/extensions"
 	"gp/internal/extensions/js"
 	"gp/internal/mcp"
 	"gp/internal/modes/subagent"
@@ -72,7 +73,10 @@ func (r *Runner) Run(ctx context.Context, prompt string) error {
 
 	cfg := r.resolveSettings(cwd)
 
-	homeDir, _ := os.UserHomeDir()
+	homeDir := r.opts.HomeDir
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
 	authStore := auth.NewStore(homeDir)
 
 	modelName := r.resolveModelName(cfg)
@@ -109,6 +113,32 @@ func (r *Runner) Run(ctx context.Context, prompt string) error {
 		return fmt.Errorf("resolve registry: %w", err)
 	}
 
+	var extDirs, disabledExts []string
+	var allowDestructive bool
+	if cfg != nil {
+		extDirs = append([]string(nil), cfg.ExtensionDirs...)
+		disabledExts = append([]string(nil), cfg.DisabledExtensions...)
+		allowDestructive = cfg.ExtensionAllowDestructive
+	}
+	extReg := extensions.NewRegistry(extensions.RegistryConfig{
+		Load: extensions.LoadOptions{
+			Cwd:                cwd,
+			HomeDir:            homeDir,
+			ExtraDirs:          extDirs,
+			DisabledExtensions: disabledExts,
+		},
+		AuthStore:        authStore,
+		AllowDestructive: allowDestructive,
+	})
+	defer extReg.CloseAll()
+
+	if len(extReg.ListStatus()) > 0 {
+		allowDiscover := allowlistIncludes(r.opts.ToolAllowlist, "ext_discover")
+		allowDescribe := allowlistIncludes(r.opts.ToolAllowlist, "ext_describe")
+		allowCall := allowlistIncludes(r.opts.ToolAllowlist, "ext_call")
+		_ = extensions.RegisterToolsFiltered(reg, extReg, allowDiscover, allowDescribe, allowCall)
+	}
+
 	// 接线真实子 Agent 执行器，避免 subagent 工具退化为空回执 stub
 	if err := subagent.WireRunner(reg, prov, modelName, cwd); err != nil {
 		_ = err // 子 Agent 不可用时降级为内置 stub，不阻塞主流程
@@ -118,9 +148,24 @@ func (r *Runner) Run(ctx context.Context, prompt string) error {
 	ag.SetCwd(cwd)
 
 	resLoader := resources.NewResourceLoader(cwd, homeDir)
-	sysPrompt := resLoader.BuildSystemPrompt(cfg.SystemPrompt)
-	if sysPrompt != "" {
-		ag.SetSystemPrompt(sysPrompt)
+	if cfg != nil {
+		resLoader.SetExtraSkillDirs(cfg.SkillDirs)
+		resLoader.SetDisabledSkills(cfg.DisabledSkills)
+		resLoader.SetUnregisteredSkills(cfg.UnregisteredSkills)
+	}
+	baseSysPrompt := ""
+	if cfg != nil {
+		baseSysPrompt = cfg.SystemPrompt
+	}
+	var sysParts []string
+	if sysPrompt := strings.TrimSpace(resLoader.BuildSystemPrompt(baseSysPrompt)); sysPrompt != "" {
+		sysParts = append(sysParts, sysPrompt)
+	}
+	if extDir := strings.TrimSpace(extReg.RenderDirectoryPrompt()); extDir != "" {
+		sysParts = append(sysParts, extDir)
+	}
+	if len(sysParts) > 0 {
+		ag.SetSystemPrompt(strings.Join(sysParts, "\n\n"))
 	}
 
 	store := r.opts.Storage
@@ -187,6 +232,18 @@ func (r *Runner) resolveRegistry(cwd string, cfg *settings.Settings) (*tools.Reg
 		reg = reg.ScopedRegistry(r.opts.ToolAllowlist)
 	}
 	return reg, nil
+}
+
+func allowlistIncludes(allowlist []string, target string) bool {
+	if len(allowlist) == 0 {
+		return true
+	}
+	for _, item := range allowlist {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) resolveSettings(cwd string) *settings.Settings {

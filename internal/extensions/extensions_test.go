@@ -744,7 +744,118 @@ adapter:
 	if _, ok := tReg.Get("ext_describe"); !ok {
 		t.Fatalf("expected ext_describe registered")
 	}
+	if _, ok := tReg.Get("ext_discover"); !ok {
+		t.Fatalf("expected ext_discover registered")
+	}
 	if _, ok := tReg.Get("ext_call"); ok {
 		t.Fatalf("expected ext_call NOT registered when allowCall=false")
+	}
+}
+
+func TestExtensions_DiscoverByIntent_HybridAndBudgetOverflow(t *testing.T) {
+	cwd := t.TempDir()
+
+	// Seed enough dummy extensions to overflow maxDirBytes (7500B), forcing tail extensions out of Stage 0.
+	for i := 0; i < 45; i++ {
+		name := "filler-ext-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		dir := filepath.Join(cwd, ".gp", "extensions", name)
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "extension.yaml"), []byte(`
+api_version: gp.ext/v1
+name: `+name+`
+description: "`+strings.Repeat("placeholder utility extension ", 5)+`"
+use_when: "only for synthetic filler budget testing"
+adapter:
+  type: guide
+`), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "GUIDE.md"), []byte("filler guide"), 0o644)
+	}
+
+	// Target extension alphabetically near the end ('zzz-cloud-logs'), omitted from Stage 0 directory,
+	// with 10 actions (>6, <=12) and semantic use_when / avoid_when.
+	targetDir := filepath.Join(cwd, ".gp", "extensions", "zzz-cloud-logs")
+	_ = os.MkdirAll(targetDir, 0o755)
+	_ = os.WriteFile(filepath.Join(targetDir, "extension.yaml"), []byte(`
+api_version: gp.ext/v1
+name: zzz-cloud-logs
+description: "Query cloud service historical logs and trace chains"
+use_when: "investigating dev/prod 500 errors, slow SQL, or request trace logs"
+avoid_when: "writing unit tests or reading local source files"
+guide: GUIDE.md
+governance:
+  default_risk: read
+  subagent_policy: deny
+adapter:
+  type: cli
+  command: echo
+actions:
+  - name: latest
+    description: "Fetch the most recent N service logs without keywords"
+  - name: sls_search
+    description: "Search logs by SLS query syntax"
+  - name: keyword_search
+    description: "Search logs by plain keyword"
+  - name: trace
+    description: "Follow all logs for a request trace_id"
+  - name: grep
+    description: "Filter cached search results locally"
+  - name: environments
+    description: "List available deployment environments"
+  - name: services
+    description: "List service names in an environment"
+  - name: inspect_fields
+    description: "Inspect actual JSON log fields"
+  - name: doctor
+    description: "Check token expiration and connectivity"
+  - name: gc
+    description: "Prune expired log cache"
+`), 0o644)
+	_ = os.WriteFile(filepath.Join(targetDir, "GUIDE.md"), []byte("Use latest for recent 500 errors."), 0o644)
+
+	reg := NewRegistry(RegistryConfig{Load: LoadOptions{Cwd: cwd}})
+	defer reg.CloseAll()
+
+	dirPrompt := reg.RenderDirectoryPrompt()
+	if !strings.Contains(dirPrompt, "ext_discover(intent)") {
+		t.Fatalf("expected Stage 0 directory to advertise ext_discover on overflow, got:\n%s", dirPrompt)
+	}
+	if strings.Contains(dirPrompt, "zzz-cloud-logs") {
+		t.Fatalf("expected zzz-cloud-logs to be omitted by Stage 0 budget overflow, got:\n%s", dirPrompt)
+	}
+
+	// Register tools and invoke ext_discover by natural-language intent.
+	tReg := tools.NewRegistry()
+	if err := RegisterTools(tReg, reg); err != nil {
+		t.Fatalf("RegisterTools error = %v", err)
+	}
+	discTool, ok := tReg.Get("ext_discover")
+	if !ok {
+		t.Fatalf("expected ext_discover tool registered")
+	}
+
+	res, err := discTool.Execute(&tools.ToolContext{Context: context.Background()}, json.RawMessage(`{"intent":"investigating prod 500 errors and slow SQL trace logs","limit":3}`))
+	if err != nil || res.IsError {
+		t.Fatalf("ext_discover failed: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(res.Content, "zzz-cloud-logs") ||
+		!strings.Contains(res.Content, "use_when: investigating dev/prod 500 errors") ||
+		!strings.Contains(res.Content, "avoid_when: writing unit tests") ||
+		!strings.Contains(res.Content, "trace") {
+		t.Fatalf("expected ext_discover to surface zzz-cloud-logs, use_when/avoid_when, and top actions, got:\n%s", res.Content)
+	}
+
+	// Query targeting recent logs without keywords should rank `latest` in top_actions.
+	resLatest, err := discTool.Execute(&tools.ToolContext{Context: context.Background()}, json.RawMessage(`{"intent":"most recent service logs without keywords","limit":2}`))
+	if err != nil || resLatest.IsError || !strings.Contains(resLatest.Content, "latest") {
+		t.Fatalf("expected ext_discover to surface latest action, err=%v res=%+v", err, resLatest)
+	}
+
+	// Subagent with subagent_policy=deny must NOT discover zzz-cloud-logs.
+	subRes, err := discTool.Execute(&tools.ToolContext{Context: context.Background(), IsSubagent: true}, json.RawMessage(`{"intent":"zzz-cloud-logs slow SQL trace"}`))
+	if err != nil || subRes.IsError {
+		t.Fatalf("subagent ext_discover failed: err=%v res=%+v", err, subRes)
+	}
+	if strings.Contains(subRes.Content, "**zzz-cloud-logs**") || !strings.Contains(subRes.Content, "未检索到") {
+		t.Fatalf("expected subagent_policy=deny extension hidden from subagent ext_discover, got:\n%s", subRes.Content)
 	}
 }

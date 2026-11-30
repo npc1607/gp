@@ -27,7 +27,8 @@ type ExtensionSpec struct {
 	Name        string          `yaml:"name" json:"name"`
 	Version     string          `yaml:"version,omitempty" json:"version,omitempty"`
 	Description string          `yaml:"description" json:"description"`
-	Triggers    []string        `yaml:"triggers,omitempty" json:"triggers,omitempty"`
+	UseWhen     string          `yaml:"use_when,omitempty" json:"use_when,omitempty"`
+	AvoidWhen   string          `yaml:"avoid_when,omitempty" json:"avoid_when,omitempty"`
 	Guide       string          `yaml:"guide,omitempty" json:"guide,omitempty"`
 	Enabled     *bool           `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	Governance  GovernanceSpec  `yaml:"governance,omitempty" json:"governance,omitempty"`

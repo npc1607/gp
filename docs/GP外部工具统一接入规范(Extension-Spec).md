@@ -79,9 +79,8 @@ api_version: gp.ext/v1              # 必填，固定版本标识
 name: data-test-platform            # 必填，正则 ^[a-z0-9][a-z0-9_-]{0,63}$
 version: "1.0.0"                    # 可选，语义化版本号
 description: "一句话说明能力用途"      # 必填，建议 <= 120 字符（用于 Stage 0 目录）
-triggers:                           # 可选，轻量意图关键词（用于 BM25 检索加权）
-  - data-service
-  - 慢SQL
+use_when: "自然语言描述何时应当选用此扩展" # 可选，用于 Stage 0 语义路由与 ext_discover 混合检索
+avoid_when: "自然语言描述何时不应选用"   # 可选，明确反例边界，降低误触发
 guide: GUIDE.md                     # 可选，相对 Extension 目录的路径（禁止 .. 越界）
 enabled: true                       # 可选，默认 true（可被 settings.disabled_extensions 覆盖）
 
@@ -450,7 +449,8 @@ api_version: gp.ext/v1
 name: data-test-platform
 version: "1.0.0"
 description: 本地与云端 data-service 接口测试、实时日志检索与慢 SQL 诊断平台
-triggers: [data-service, 慢SQL, 日志, 接口测试, trace_id, openapi]
+use_when: 需要做本地或云端 data-service 接口联调、日志检索或慢 SQL 诊断时
+avoid_when: 仅阅读本地仓库代码或运行单元测试时
 guide: GUIDE.md
 
 governance:

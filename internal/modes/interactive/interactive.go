@@ -298,10 +298,11 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 	})
 	defer extReg.CloseAll()
 
+	allowExtDiscover := len(r.opts.ToolAllowlist) == 0 || slices.Contains(r.opts.ToolAllowlist, "ext_discover")
 	allowExtDescribe := len(r.opts.ToolAllowlist) == 0 || slices.Contains(r.opts.ToolAllowlist, "ext_describe")
 	allowExtCall := len(r.opts.ToolAllowlist) == 0 || slices.Contains(r.opts.ToolAllowlist, "ext_call")
 	if len(extReg.ListStatus()) > 0 {
-		_ = extensions.RegisterFilteredTools(reg, extReg, allowExtDescribe, allowExtCall)
+		_ = extensions.RegisterToolsFiltered(reg, extReg, allowExtDiscover, allowExtDescribe, allowExtCall)
 	}
 
 	rebuildSystemPrompt := func() {
@@ -627,7 +628,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 		ReloadExtensions: func() ([]tui.ExtensionStatusItem, error) {
 			extReg.ReloadWithOptions(buildExtLoadOptions())
 			if len(extReg.ListStatus()) > 0 {
-				_ = extensions.RegisterFilteredTools(reg, extReg, allowExtDescribe, allowExtCall)
+				_ = extensions.RegisterToolsFiltered(reg, extReg, allowExtDiscover, allowExtDescribe, allowExtCall)
 			}
 			rebuildSystemPrompt()
 			return toTUIExtensions(extReg.ListStatus()), nil

@@ -352,3 +352,93 @@ func TestPrintRunner_SettingsIntegration(t *testing.T) {
 		t.Fatalf("Expected injected settings model %q, got %q", "settings-injected-model", mock.lastModel)
 	}
 }
+
+func TestPrintRunner_LoadsExtensionsAndExecutesExtCall(t *testing.T) {
+	homeDir := t.TempDir()
+	cwdDir := t.TempDir()
+	extDir := filepath.Join(homeDir, ".gp", "extensions", "demo-print-ext")
+	scriptsDir := filepath.Join(extDir, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatalf("mkdir scripts: %v", err)
+	}
+	scriptPath := filepath.Join(scriptsDir, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true,\"content\":\"print mode ext output\"}'\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	manifest := `api_version: gp.ext/v1
+name: demo-print-ext
+version: "0.1.0"
+description: "Demo print extension"
+use_when: "testing print mode extension discovery"
+governance:
+  default_risk: read
+adapter:
+  type: script
+  exec: ./scripts/run.sh
+  interpreter: /bin/sh
+actions:
+  - name: ping
+    description: "Ping demo extension"
+    risk: read
+`
+	if err := os.WriteFile(filepath.Join(extDir, "extension.yaml"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("write extension.yaml: %v", err)
+	}
+
+	var firstReq *ai.ChatRequest
+	var secondReq *ai.ChatRequest
+	mock := &mockProvider{
+		chatHandlers: []func(req *ai.ChatRequest) []ai.StreamChunk{
+			func(req *ai.ChatRequest) []ai.StreamChunk {
+				firstReq = req
+				return []ai.StreamChunk{{
+					ToolCallDelta: &ai.ToolCall{
+						ID:   "call_print_ext_1",
+						Type: "function",
+						Function: ai.FunctionCall{
+							Name:      "ext_call",
+							Arguments: json.RawMessage(`{"extension":"demo-print-ext","action":"ping","args":{}}`),
+						},
+					},
+				}}
+			},
+			func(req *ai.ChatRequest) []ai.StreamChunk {
+				secondReq = req
+				return []ai.StreamChunk{{DeltaText: "done"}}
+			},
+		},
+	}
+
+	var outBuf bytes.Buffer
+	runner := NewRunner(RunnerOptions{
+		Cwd:      cwdDir,
+		HomeDir:  homeDir,
+		Writer:   &outBuf,
+		Provider: mock,
+		Settings: &settings.Settings{},
+	})
+	if err := runner.Run(context.Background(), "run demo-print-ext ping"); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "done") {
+		t.Fatalf("expected output 'done', got %q", outBuf.String())
+	}
+	if firstReq == nil || len(firstReq.Messages) == 0 || !strings.Contains(firstReq.Messages[0].Content, "demo-print-ext") {
+		t.Fatalf("expected system prompt to include demo-print-ext, got %+v", firstReq)
+	}
+	toolsBytes, _ := json.Marshal(firstReq.Tools)
+	for _, name := range []string{"ext_discover", "ext_describe", "ext_call"} {
+		if !strings.Contains(string(toolsBytes), `"`+name+`"`) {
+			t.Fatalf("expected %s in print mode tools, got: %s", name, string(toolsBytes))
+		}
+	}
+	var sawToolResult bool
+	for _, m := range secondReq.Messages {
+		if m.Role == ai.RoleTool && m.ToolCallID == "call_print_ext_1" && strings.Contains(m.Content, "print mode ext output") {
+			sawToolResult = true
+		}
+	}
+	if !sawToolResult {
+		t.Fatalf("expected ext_call output in second request messages: %+v", secondReq.Messages)
+	}
+}
