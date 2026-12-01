@@ -30,26 +30,27 @@ const (
 
 // OverlayState 管理 /model、/login、/logout、/skills、/mcp、/statusline、/ext 的交互式选择与输入状态
 type OverlayState struct {
-	Kind        OverlayKind
-	Cursor      int
-	SearchQuery string
-	KeyInput    textinput.Model
-	KeyInit     bool
-	TargetProv  string
-	Models      []auth.ModelEntry
-	Providers   []auth.ProviderSpec
-	LoggedInIDs []string
-	Sessions    []storage.SessionSummary
+	Kind            OverlayKind
+	Cursor          int
+	SearchQuery     string
+	KeyInput        textinput.Model
+	KeyInit         bool
+	TargetProv      string
+	Models          []auth.ModelEntry
+	Providers       []auth.ProviderSpec
+	LoggedInIDs     []string
+	Sessions        []storage.SessionSummary
 	Skills          []SkillStatusItem
 	MCPs            []MCPStatusItem
 	Segments        []StatusSegment
 	Extensions      []ExtensionStatusItem
 	ThinkingLevel   string
 	ThinkingOptions []ai.ThinkingOption
+	ThinkingLookup  func(provider, model string) string
 	StatusNote      string
 }
 
-func (o *OverlayState) syncThinkingOptionsForCursor(fallbackProvider, fallbackModel string) {
+func (o *OverlayState) cursorModelTarget(fallbackProvider, fallbackModel string) (string, string) {
 	prov := fallbackProvider
 	model := fallbackModel
 	filtered := o.filteredModels()
@@ -60,8 +61,16 @@ func (o *OverlayState) syncThinkingOptionsForCursor(fallbackProvider, fallbackMo
 			model = filtered[o.Cursor].ID
 		}
 	}
+	return prov, model
+}
+
+func (o *OverlayState) syncThinkingOptionsForCursor(fallbackProvider, fallbackModel string) {
+	prov, model := o.cursorModelTarget(fallbackProvider, fallbackModel)
 	prof := ai.ResolveThinkingProfile(nil, prov, model)
 	o.ThinkingOptions = prof.Options
+	if o.ThinkingLookup != nil {
+		o.ThinkingLevel = ai.NormalizeThinkingLevel(prof, o.ThinkingLookup(prov, model))
+	}
 }
 
 func cycleThinkingLevel(opts []ai.ThinkingOption, cur string, step int) string {
@@ -159,9 +168,10 @@ func RenderOverlay(o *OverlayState, width int, activeModel string, store *auth.S
 		if len(opts) == 0 {
 			opts = ai.DefaultThinkingProfile().Options
 		}
+		effectiveThink := ai.NormalizeThinkingLevel(ai.ThinkingProfile{Options: opts}, curThink)
 		for _, opt := range opts {
 			lbl := opt.DisplayLabel()
-			if strings.ToLower(opt.ID) == curThink {
+			if strings.ToLower(opt.ID) == strings.ToLower(effectiveThink) {
 				thinkPills = append(thinkPills, t.BoldFg(t.Warning, "["+lbl+"]"))
 			} else {
 				thinkPills = append(thinkPills, t.Fg(t.Muted, lbl))
@@ -373,16 +383,19 @@ func (m *MainUIModel) HandleOverlayKey(msg tea.KeyMsg) bool {
 		case "tab", "right":
 			next := cycleThinkingLevel(m.overlay.ThinkingOptions, m.overlay.ThinkingLevel, 1)
 			m.overlay.ThinkingLevel = next
-			m.applyThinkingSelection(next)
+			prov, model := m.overlay.cursorModelTarget(m.header.ProviderName, m.header.ModelName)
+			m.applyThinkingSelectionForModel(prov, model, next)
 		case "shift+tab", "left":
 			next := cycleThinkingLevel(m.overlay.ThinkingOptions, m.overlay.ThinkingLevel, -1)
 			m.overlay.ThinkingLevel = next
-			m.applyThinkingSelection(next)
+			prov, model := m.overlay.cursorModelTarget(m.header.ProviderName, m.header.ModelName)
+			m.applyThinkingSelectionForModel(prov, model, next)
 		case "backspace":
 			rs := []rune(m.overlay.SearchQuery)
 			if len(rs) > 0 {
 				m.overlay.SearchQuery = string(rs[:len(rs)-1])
 				m.overlay.Cursor = 0
+				m.overlay.syncThinkingOptionsForCursor(m.header.ProviderName, m.header.ModelName)
 			}
 		case "enter", "ctrl+s":
 			persist := key == "ctrl+s"
@@ -401,6 +414,7 @@ func (m *MainUIModel) HandleOverlayKey(msg tea.KeyMsg) bool {
 			if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
 				m.overlay.SearchQuery += string(msg.Runes)
 				m.overlay.Cursor = 0
+				m.overlay.syncThinkingOptionsForCursor(m.header.ProviderName, m.header.ModelName)
 			}
 		}
 		return true

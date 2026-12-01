@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -39,49 +40,55 @@ type HeaderInfo struct {
 
 // MainUIModel 全局终端界面状态模型（融合 pi-tidy + pi-zentui 视觉与交互）
 type MainUIModel struct {
-	header          HeaderInfo
-	config          UIConfig
-	theme           Theme
-	activeTabID     string
-	tabIDs          []string
-	agentBuffers    map[string]*AgentViewBuffer
-	workflowTree    *WorkflowTreeModel
-	tray            *ActiveTrayModel
-	working         *WorkingLineState
-	footer          *FooterState
-	authStore       *auth.Store
-	overlay         *OverlayState
-	askUser             *AskUserDialogState
-	inputArea           textinput.Model
-	zoomArea            textarea.Model
-	editorZoomed        bool
-	editorSelectedAll   bool
-	inputBus            *InputBus
-	inputHistory        *InputHistory
-	vim                 *VimState
-	keymap              *KeymapRegistry
-	selection           TextSelectionState
-	mouseEnabled        bool
-	pendingCmd          tea.Cmd
-	primaryBusy         bool
-	interruptedThisTurn bool
-	width               int
-	height              int
-	ready               bool
-	showDAG             bool
-	tickCount           int
-	compCursor          int
-	onUserSubmit        func(prompt string)
-	onCancel            func()
-	onModelChange       func(entry auth.ModelEntry, persist bool) error
-	onThinkingChange    func(level string) error
-	onAuthChange        func(providerID string)
-	onListSessions   func() ([]storage.SessionSummary, error)
-	onResumeSession  func(sessionID string) ([]ai.Message, error)
-	onCompact        func(focus string) (int64, int64, error)
-	resourceHandlers ResourceHandlers
-	fpsTicker        time.Duration
+	header                HeaderInfo
+	config                UIConfig
+	theme                 Theme
+	activeTabID           string
+	tabIDs                []string
+	agentBuffers          map[string]*AgentViewBuffer
+	workflowTree          *WorkflowTreeModel
+	tray                  *ActiveTrayModel
+	working               *WorkingLineState
+	footer                *FooterState
+	authStore             *auth.Store
+	overlay               *OverlayState
+	askUser               *AskUserDialogState
+	inputArea             textinput.Model
+	zoomArea              textarea.Model
+	editorZoomed          bool
+	editorSelectedAll     bool
+	inputBus              *InputBus
+	inputHistory          *InputHistory
+	vim                   *VimState
+	keymap                *KeymapRegistry
+	selection             TextSelectionState
+	mouseEnabled          bool
+	pendingCmd            tea.Cmd
+	primaryBusy           bool
+	interruptedThisTurn   bool
+	width                 int
+	height                int
+	ready                 bool
+	showDAG               bool
+	tickCount             int
+	compCursor            int
+	onUserSubmit          func(prompt string)
+	onCancel              func()
+	onModelChange         func(entry auth.ModelEntry, persist bool) error
+	onThinkingChange      func(level string) error
+	onModelThinkingChange func(provider, model, level string) error
+	onModelThinkingLookup func(provider, model string) string
+	onAuthChange          func(providerID string)
+	onListSessions        func() ([]storage.SessionSummary, error)
+	onResumeSession       func(sessionID string) ([]ai.Message, error)
+	onCompact             func(focus string) (int64, int64, error)
+	onUsageInspect        UsageInspectFunc
+	resourceHandlers      ResourceHandlers
+	fpsTicker             time.Duration
 }
+
+// UsageInspectFunc 异步查询当前活跃厂商的账号配额与分桶明细（供 /usage 命令调用）
+type UsageInspectFunc func(ctx context.Context) (provider, model string, snap *ai.QuotaSnapshot, supported bool, err error)
 
 // NewMainUIModel 创建全局终端界面主模型
 func NewMainUIModel(header HeaderInfo, onSubmit func(prompt string)) *MainUIModel {
@@ -271,9 +278,21 @@ func (m *MainUIModel) SetCompactHandler(fn func(focus string) (int64, int64, err
 	m.onCompact = fn
 }
 
+// SetUsageInspectHandler 注册 /usage 实时配额查询回调
+func (m *MainUIModel) SetUsageInspectHandler(fn UsageInspectFunc) {
+	m.onUsageInspect = fn
+}
+
 // SetThinkingChangeHandler 注册思考深度变更回调
 func (m *MainUIModel) SetThinkingChangeHandler(fn func(level string) error) {
 	m.onThinkingChange = fn
+}
+
+// SetModelThinkingHandlers 注册按 provider/model 维度查询与修改思考深度的回调
+func (m *MainUIModel) SetModelThinkingHandlers(lookup func(provider, model string) string, onChange func(provider, model, level string) error) {
+	m.onModelThinkingLookup = lookup
+	m.onModelThinkingChange = onChange
+	m.overlay.ThinkingLookup = lookup
 }
 
 // Footer 返回底部状态栏实例，供外部模块或插件访问
@@ -439,7 +458,7 @@ func (m *MainUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			relY := msg.Y - headerOffset
 			if relY >= 0 && relY < bodyH {
 				absLine := activeBuf.Viewport.YOffset + relY
-				if activeBuf.Transcript.HandleClick(absLine) {
+				if activeBuf.Transcript.HandleClickAt(absLine, msg.X) {
 					activeBuf.SyncViewport(m.theme, m.config, m.transcriptPulseGlyph(), false)
 				}
 			}
@@ -619,6 +638,7 @@ func (m *MainUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			buf.Dirty = true
+			buf.AutoScroll = true
 			return m, tea.Batch(cmds...)
 
 		case TurnStartMsg:
@@ -692,6 +712,29 @@ func (m *MainUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.footer != nil {
 				m.footer.ApplyContextMetrics(specMsg)
 			}
+			return m, tea.Batch(cmds...)
+
+		case QuotaUpdatedMsg:
+			if m.footer != nil {
+				m.footer.ApplyQuota(specMsg)
+			}
+			return m, tea.Batch(cmds...)
+
+		case UsageInspectMsg:
+			if !m.primaryBusy {
+				m.working.Active = false
+			}
+			snap := specMsg.Snapshot
+			if snap != nil && m.footer != nil {
+				m.footer.ApplyQuota(QuotaUpdatedMsg{Snapshot: snap})
+			} else if snap == nil && m.footer != nil && specMsg.Supported {
+				snap = m.footer.QuotaSnapshotCopy()
+			}
+			errMsg := ""
+			if specMsg.Err != nil {
+				errMsg = specMsg.Err.Error()
+			}
+			m.addUsageCard(specMsg.Provider, specMsg.Model, snap, specMsg.Supported, errMsg)
 			return m, tea.Batch(cmds...)
 
 		case AgentStatusChangedMsg:
@@ -947,6 +990,7 @@ func (m *MainUIModel) handleLocalCommand(raw string) bool {
 		m.overlay.Cursor = 0
 		m.overlay.SearchQuery = query
 		m.overlay.Models = models
+		m.overlay.ThinkingLookup = m.onModelThinkingLookup
 		m.overlay.ThinkingLevel = m.header.ThinkingLevel
 		m.overlay.syncThinkingOptionsForCursor(m.header.ProviderName, m.header.ModelName)
 		return true
@@ -1110,6 +1154,35 @@ func (m *MainUIModel) handleLocalCommand(raw string) bool {
 		}
 		return true
 
+	case "/usage":
+		if m.onUsageInspect != nil {
+			fn := m.onUsageInspect
+			if !m.primaryBusy {
+				m.working.Active = true
+				m.working.TaskDesc = "Fetching usage…"
+				m.working.StartedAt = time.Now()
+			}
+			m.pendingCmd = func() tea.Msg {
+				qCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				prov, mod, snap, supported, err := fn(qCtx)
+				return UsageInspectMsg{
+					Provider:  prov,
+					Model:     mod,
+					Snapshot:  snap,
+					Supported: supported,
+					Err:       err,
+				}
+			}
+			return true
+		}
+		var cached *ai.QuotaSnapshot
+		if m.footer != nil {
+			cached = m.footer.QuotaSnapshotCopy()
+		}
+		m.addUsageCard(m.header.ProviderName, m.header.ModelName, cached, cached != nil, "")
+		return true
+
 	case "/statusline":
 		if m.footer == nil {
 			return true
@@ -1177,6 +1250,40 @@ func (m *MainUIModel) handleLocalCommand(raw string) bool {
 		return true
 	}
 	return false
+}
+
+func (m *MainUIModel) addUsageCard(provider, model string, snap *ai.QuotaSnapshot, supported bool, errMsg string) {
+	if strings.TrimSpace(provider) == "" {
+		provider = m.header.ProviderName
+	}
+	if strings.TrimSpace(model) == "" {
+		model = m.header.ModelName
+	}
+	var inTok, outTok, ctxUsed, ctxWin int64
+	if m.footer != nil {
+		snapF, _ := m.footer.snapshot()
+		inTok = snapF.InputTokens
+		outTok = snapF.OutputTokens
+		ctxUsed = snapF.ContextUsed
+		if snapF.LastInputTokens > ctxUsed {
+			ctxUsed = snapF.LastInputTokens
+		}
+		ctxWin = snapF.ContextWindow
+	}
+	if buf, ok := m.agentBuffers[m.activeTabID]; ok {
+		buf.Transcript.AddUsageCard(&UsageReportItem{
+			Provider:      provider,
+			Model:         model,
+			Snapshot:      cloneQuotaSnapshot(snap),
+			Supported:     supported,
+			ErrMsg:        errMsg,
+			InputTokens:   inTok,
+			OutputTokens:  outTok,
+			ContextUsed:   ctxUsed,
+			ContextWindow: ctxWin,
+		})
+		buf.SyncViewport(m.theme, m.config, m.transcriptPulseGlyph(), true)
+	}
 }
 
 func (m *MainUIModel) addSystemNotice(msg string, isErr bool) {
@@ -1257,6 +1364,12 @@ func (m *MainUIModel) applyModelSelection(entry auth.ModelEntry, persist bool) {
 	if entry.BaseURL != "" {
 		m.header.BaseURL = entry.BaseURL
 	}
+	prof := ai.ResolveThinkingProfile(nil, m.header.ProviderName, entry.ID)
+	rawThink := m.header.ThinkingLevel
+	if m.onModelThinkingLookup != nil {
+		rawThink = m.onModelThinkingLookup(m.header.ProviderName, entry.ID)
+	}
+	m.header.ThinkingLevel = ai.NormalizeThinkingLevel(prof, rawThink)
 	for _, buf := range m.agentBuffers {
 		buf.SetModelInfo(m.header.ModelName, m.header.ProviderName)
 	}
@@ -1282,6 +1395,36 @@ func (m *MainUIModel) applyThinkingSelection(level string) {
 		}
 	}
 	m.header.ThinkingLevel = level
+}
+
+func (m *MainUIModel) applyThinkingSelectionForModel(provider, model, level string) {
+	if m.onModelThinkingChange != nil {
+		if err := m.onModelThinkingChange(provider, model, level); err != nil {
+			m.addSystemNotice(fmt.Sprintf("Set thinking level failed: %v", err), true)
+			return
+		}
+		if sameModelTarget(m.header.ProviderName, m.header.ModelName, provider, model) {
+			m.header.ThinkingLevel = level
+		}
+		return
+	}
+	m.applyThinkingSelection(level)
+}
+
+func sameModelTarget(curProv, curModel, targetProv, targetModel string) bool {
+	normModel := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if _, after, ok := strings.Cut(s, "/"); ok {
+			return after
+		}
+		return s
+	}
+	if normModel(curModel) != normModel(targetModel) {
+		return false
+	}
+	cp := strings.ToLower(strings.TrimSpace(curProv))
+	tp := strings.ToLower(strings.TrimSpace(targetProv))
+	return cp == "" || tp == "" || cp == tp
 }
 
 // resetSubagentViews 清理上一轮对话产生的子 Agent Tab、DAG 拓扑树及托盘状态，恢复主视图显示

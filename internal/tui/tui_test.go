@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -745,6 +746,108 @@ func TestTUI_PiZentui_EditorWorkingLineAndFooter(t *testing.T) {
 	}
 }
 
+func TestTUI_FooterQuotaUsedTotalAndOrgFallback(t *testing.T) {
+	m := createTestMainUIModel(t, nil)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// 默认无配额且 CostUSD=0：不展示无意义的 "$0.00"
+	view0 := ansi.Strip(m.View())
+	if strings.Contains(view0, "$0.00") {
+		t.Fatalf("expected dead $0.00 to be hidden when no quota or cost, got:\n%s", view0)
+	}
+
+	// 1. 个人 Credits 配额：显示 used/total cr
+	_, _ = m.Update(QuotaUpdatedMsg{Snapshot: &ai.QuotaSnapshot{
+		Provider:  "qoder",
+		Unit:      "cr",
+		Used:      120,
+		Total:     2000,
+		Remaining: 1880,
+		Buckets: []ai.QuotaBucket{
+			{Name: "套餐内 Credits", Kind: "plan", Used: 100, Total: 1500, Remaining: 1400, Available: true},
+			{Name: "资源包", Kind: "pack", Used: 20, Total: 500, Remaining: 480, Available: true, ExpiresAt: "2026-12-31"},
+			{Name: "组织共享池", Kind: "shared", Used: 300, Total: 5000, Remaining: 4700, Available: true},
+		},
+	}})
+	viewPersonal := ansi.Strip(m.View())
+	if !strings.Contains(viewPersonal, "120/2000 cr") {
+		t.Fatalf("expected personal quota 120/2000 cr in footer, got:\n%s", viewPersonal)
+	}
+
+	// 2. 个人额度为 0 回退组织共享池：显示 org used/total cr
+	_, _ = m.Update(QuotaUpdatedMsg{Snapshot: &ai.QuotaSnapshot{
+		Provider:  "qoder",
+		Label:     "org",
+		Unit:      "cr",
+		Used:      250,
+		Total:     2000,
+		Remaining: 1750,
+		Source:    "https://openapi.qoder.com.cn/api/v2/quota/usage",
+		Buckets: []ai.QuotaBucket{
+			{Name: "套餐内 Credits", Kind: "plan", Used: 500, Total: 500, Remaining: 0, Available: true},
+			{Name: "组织共享池", Kind: "shared", Used: 250, Total: 2000, Remaining: 1750, Available: true},
+		},
+	}})
+	viewOrg := ansi.Strip(m.View())
+	if !strings.Contains(viewOrg, "org 250/2000 cr") {
+		t.Fatalf("expected org shared pool quota in footer, got:\n%s", viewOrg)
+	}
+
+	// 2.5 /usage 命令：通过抽象 handler 实时拉取并展示个人包与组织共享池分桶明细
+	m.SetUsageInspectHandler(func(ctx context.Context) (string, string, *ai.QuotaSnapshot, bool, error) {
+		return "qoder", "qmodel_latest", m.footer.QuotaSnapshotCopy(), true, nil
+	})
+	m.inputArea.SetValue("/usage")
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.pendingCmd == nil {
+		t.Fatalf("expected async pendingCmd for /usage command")
+	}
+	cmd := m.pendingCmd
+	m.pendingCmd = nil
+	resMsg := cmd()
+	_, _ = m.Update(resMsg)
+	viewUsage := ansi.Strip(m.View())
+	for _, want := range []string{"╭─", "Usage ·", "qoder/qmodel_latest", "org 250/2000 cr", "[个人]", "套餐内 Credits", "[组织池]", "组织共享池", "█", "/api/v2/quota/usage"} {
+		if !strings.Contains(viewUsage, want) {
+			t.Fatalf("expected /usage card output to contain %q, got:\n%s", want, viewUsage)
+		}
+	}
+	if strings.Contains(viewUsage, "Querying current provider") {
+		t.Fatalf("expected no stale querying placeholder text above card, got:\n%s", viewUsage)
+	}
+
+	// 2.6 不支持配额查询的厂商（如 openai）：优雅提示未提供接口但展示会话 Token
+	m.SetUsageInspectHandler(func(ctx context.Context) (string, string, *ai.QuotaSnapshot, bool, error) {
+		return "openai", "gpt-4o", nil, false, nil
+	})
+	m.inputArea.SetValue("/usage")
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.pendingCmd == nil {
+		t.Fatalf("expected async pendingCmd for unsupported /usage command")
+	}
+	cmd2 := m.pendingCmd
+	m.pendingCmd = nil
+	_, _ = m.Update(cmd2())
+	viewUnsupported := ansi.Strip(m.View())
+	if !strings.Contains(viewUnsupported, "openai/gpt-4o") || !strings.Contains(viewUnsupported, "未提供账户配额") {
+		t.Fatalf("expected graceful unsupported /usage card for openai, got:\n%s", viewUnsupported)
+	}
+
+	// 3. 无限额组织池
+	_, _ = m.Update(QuotaUpdatedMsg{Snapshot: &ai.QuotaSnapshot{Label: "org", Unit: "cr", Used: 42, Unlimited: true}})
+	viewUnlim := ansi.Strip(m.View())
+	if !strings.Contains(viewUnlim, "org 42/∞ cr") {
+		t.Fatalf("expected unlimited org quota in footer, got:\n%s", viewUnlim)
+	}
+
+	// 4. 切换到非配额厂商时清空底部状态栏
+	_, _ = m.Update(QuotaUpdatedMsg{Clear: true})
+	footerCleared := ansi.Strip(m.footer.Render(100, m.theme, m.config))
+	if strings.Contains(footerCleared, "cr") || strings.Contains(footerCleared, "$0.00") {
+		t.Fatalf("expected cleared quota in footer, got:\n%s", footerCleared)
+	}
+}
+
 func TestTUI_ThinkingAnimationShimmerAndTailPreview(t *testing.T) {
 	th := DefaultTheme()
 	cfg := DefaultUIConfig()
@@ -766,7 +869,7 @@ func TestTUI_ThinkingAnimationShimmerAndTailPreview(t *testing.T) {
 		t.Fatalf("expected shimmer text to preserve runes, got %q", shimmer)
 	}
 
-	// 4. 思考进行中应展示尾部实时摘要（tail preview）+ 呼吸点，结束后收束为 ◇ thought + 开头摘要
+	// 4. 思考进行中应展示 Focus Stage 圆角卡片 + 呼吸点（超过 3 行时尾部滚动并带 … 前缀），结束后收束为 ◇ thought + 开头摘要
 	st := &TurnStep{
 		Kind:           "thinking",
 		Thinking:       "First sentence about project layout and initial hypothesis, then diving deeper into the final root cause of the bug",
@@ -775,11 +878,22 @@ func TestTUI_ThinkingAnimationShimmerAndTailPreview(t *testing.T) {
 	pulse := RenderBreathingDot(th.BorderMuted, th.Thinking, 10)
 	liveLines := renderThinkingStep(st, 60, th, cfg, true, pulse)
 	livePlain := ansi.Strip(strings.Join(liveLines, "\n"))
-	if !strings.Contains(livePlain, "●") || !strings.Contains(livePlain, "thinking") {
-		t.Fatalf("expected breathing dot and thinking label while active, got:\n%s", livePlain)
+	if !strings.Contains(livePlain, "●") || !strings.Contains(livePlain, "thinking") || !strings.Contains(livePlain, "╭") {
+		t.Fatalf("expected Focus Stage card with breathing dot and thinking label while active, got:\n%s", livePlain)
 	}
-	if !strings.Contains(livePlain, "root cause of the bug") || !strings.Contains(livePlain, "… ") {
-		t.Fatalf("expected tail-scrolling preview while active thinking, got:\n%s", livePlain)
+	if !strings.Contains(livePlain, "First sentence") || !strings.Contains(livePlain, "of the bug") {
+		t.Fatalf("expected thinking content in Focus Stage card, got:\n%s", livePlain)
+	}
+
+	// 超过 3 行时自动截取尾部 3 行并加 … 前缀
+	longStep := &TurnStep{
+		Kind:           "thinking",
+		Thinking:       strings.Repeat("word ", 50) + "final tail insight",
+		ThinkStartedAt: time.Now().Add(-2 * time.Second),
+	}
+	longLivePlain := ansi.Strip(strings.Join(renderThinkingStep(longStep, 60, th, cfg, true, pulse), "\n"))
+	if !strings.Contains(longLivePlain, "… ") || !strings.Contains(longLivePlain, "final tail insight") {
+		t.Fatalf("expected tail-scrolling Focus Stage preview with ellipsis for >3 lines, got:\n%s", longLivePlain)
 	}
 
 	st.ThinkDur = 2 * time.Second
@@ -821,6 +935,8 @@ func TestTUI_MouseClickFoldedTurnAfterMultilineBanner(t *testing.T) {
 	_, _ = m.Update(TurnStartMsg{AgentID: PrimaryAgentID})
 	_, _ = m.Update(ToolCallStartMsg{AgentID: PrimaryAgentID, CallID: "c1", ToolName: "read", ArgsRaw: `{"path":"a.go"}`})
 	_, _ = m.Update(ToolCallEndMsg{AgentID: PrimaryAgentID, CallID: "c1", ToolName: "read", Result: "ok", Duration: 120 * time.Millisecond})
+	_, _ = m.Update(ToolCallStartMsg{AgentID: PrimaryAgentID, CallID: "c2", ToolName: "read", ArgsRaw: `{"path":"b.go"}`})
+	_, _ = m.Update(ToolCallEndMsg{AgentID: PrimaryAgentID, CallID: "c2", ToolName: "read", Result: "ok", Duration: 80 * time.Millisecond})
 	_, _ = m.Update(AgentStreamDeltaMsg{AgentID: PrimaryAgentID, DeltaText: "Done."})
 	_, _ = m.Update(TurnEndMsg{AgentID: PrimaryAgentID, Outcome: "completed"})
 
@@ -845,23 +961,144 @@ func TestTUI_MouseClickFoldedTurnAfterMultilineBanner(t *testing.T) {
 		t.Fatalf("expected folded turn to expand on mouse click at Y=%d, got:\n%s", turnY, vpAfterTurn)
 	}
 
-	// 再找到折叠的工具组行 `▸ 1 call` 并点击 -> 应展开工具组
+	// 再找到折叠的工具组行 `▸ 2 calls` 并点击 -> 应展开工具组
 	vpLines2 := strings.Split(vpAfterTurn, "\n")
 	groupY := -1
 	for i, line := range vpLines2 {
-		if strings.Contains(line, "▸ 1 call") {
+		if strings.Contains(line, "▸ 2 calls") {
 			groupY = i
 			break
 		}
 	}
 	if groupY < 0 {
-		t.Fatalf("expected folded tool group '▸ 1 call' after expanding turn, got:\n%s", vpAfterTurn)
+		t.Fatalf("expected folded tool group '▸ 2 calls' after expanding turn, got:\n%s", vpAfterTurn)
 	}
 	_, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: 6, Y: groupY})
 	_, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease, X: 6, Y: groupY})
 	vpAfterGroup := ansi.Strip(buf.Viewport.View())
-	if !strings.Contains(vpAfterGroup, "▾ 1 call") {
+	if !strings.Contains(vpAfterGroup, "▾ 2 calls") {
 		t.Fatalf("expected folded tool group to expand on mouse click at Y=%d, got:\n%s", groupY, vpAfterGroup)
+	}
+}
+
+func TestTUI_SchemeBA_TreeAndFocusStage(t *testing.T) {
+	th := DefaultTheme()
+	cfg := DefaultUIConfig()
+	tr := NewTranscript("gemini-4-argon", "antigravity")
+
+	tr.StartTurn(cfg)
+	tr.AppendThinkingDelta("The user is asking me to investigate visibility state in the transcript renderer.", cfg)
+	tr.StartToolCall("c1", "read", `{"path":"internal/tui/transcript.go"}`, cfg)
+	tr.FinishToolCall("c1", "read", `{"path":"internal/tui/transcript.go"}`, "line1\nline2\n", false, 40*time.Millisecond)
+	tr.AppendThinkingDelta("Checking how the transcript renderer formats tool groups and thinking previews across terminals.", cfg)
+
+	rendered := ansi.Strip(tr.Render(100, th, cfg, "✻"))
+	if !strings.Contains(rendered, "◇ thought") || !strings.Contains(rendered, "│  │ The user is asking") {
+		t.Fatalf("expected scheme B thought node with aligned vertical rail, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "└─") || !strings.Contains(rendered, "internal/tui/transcript.go") {
+		t.Fatalf("expected single tool attached with └─ branch, got:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "1 call") {
+		t.Fatalf("expected single tool not to be wrapped in '1 call' group, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "╭─ ✻ thinking") {
+		t.Fatalf("expected active thinking Focus Stage card, got:\n%s", rendered)
+	}
+
+	// 测试点击 `│` 思考行展开完整思考框，点击 `└─` 单工具行展开 ToolBox
+	lines := strings.Split(rendered, "\n")
+	quoteY, toolY := -1, -1
+	for i, l := range lines {
+		if strings.Contains(l, "│  │ The user is asking") {
+			quoteY = i
+		}
+		if strings.Contains(l, "└─") && strings.Contains(l, "read") {
+			toolY = i
+		}
+	}
+	if quoteY < 0 || toolY < 0 {
+		t.Fatalf("expected quoteY and toolY in rendered transcript:\n%s", rendered)
+	}
+	if !tr.HandleClickAt(quoteY, 6) {
+		t.Fatalf("expected clicking quote rail line to toggle thinking")
+	}
+	afterThink := ansi.Strip(tr.Render(100, th, cfg, "✻"))
+	if !strings.Contains(afterThink, "╭─ ◇ thought") {
+		t.Fatalf("expected expanded thinking frame after click, got:\n%s", afterThink)
+	}
+
+	lines2 := strings.Split(afterThink, "\n")
+	toolY2 := -1
+	for i, l := range lines2 {
+		if strings.Contains(l, "└─") && strings.Contains(l, "read") {
+			toolY2 = i
+			break
+		}
+	}
+	if toolY2 < 0 || !tr.HandleClickAt(toolY2, 10) {
+		t.Fatalf("expected clicking single tool row to expand tool box, got:\n%s", afterThink)
+	}
+	afterTool := ansi.Strip(tr.Render(100, th, cfg, "✻"))
+	if !strings.Contains(afterTool, "line2") {
+		t.Fatalf("expected expanded tool box after clicking single tool row, got:\n%s", afterTool)
+	}
+
+	// 结束后验证第 0 列对齐：▾ took / │ 导轨 / ├─ final reply 首列必须严格对齐
+	tr.AppendTextDelta("All done.", cfg)
+	tr.FinishTurn("completed", cfg)
+	tr.Items[0].Turn.Folded = false
+	settled := ansi.Strip(tr.Render(100, th, cfg, ""))
+	for i, l := range strings.Split(settled, "\n") {
+		if l == "" {
+			continue
+		}
+		if strings.HasPrefix(l, " ▾") || strings.HasPrefix(l, " │") {
+			t.Fatalf("line %d should align at column 0 without leading space, got: %q\nfull:\n%s", i, l, settled)
+		}
+	}
+	if !strings.Contains(settled, "\n├─ ") {
+		t.Fatalf("expected final reply ├─ at column 0 joining │ rail, got:\n%s", settled)
+	}
+}
+
+func TestTUI_SchemeBA_EdgeCases(t *testing.T) {
+	th := DefaultTheme()
+	cfg := DefaultUIConfig()
+
+	// 1. 多段落换行思考（含 \n）不应撑破 Focus Stage 圆角框，且 >3 行时显示尾部 3 行并带 …
+	tr := NewTranscript("gemini-4-argon", "antigravity")
+	tr.StartTurn(cfg)
+	tr.AppendThinkingDelta("para1\npara2\n\npara3\npara4", cfg)
+	// 模拟流式尾随空白 text step：不应打断 activeThinking 判定
+	tr.AppendTextDelta("\n  ", cfg)
+
+	out := ansi.Strip(tr.Render(80, th, cfg, "✻"))
+	if !strings.Contains(out, "╭─ ✻ thinking") || !strings.Contains(out, "para4") || !strings.Contains(out, "… ") {
+		t.Fatalf("expected multiline active thinking framed with tail preview despite trailing whitespace text step, got:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "para") && !strings.HasSuffix(strings.TrimRight(line, " "), "│") {
+			t.Fatalf("expected every framed thinking line to close with right border │, got line: %q", line)
+		}
+	}
+
+	// 2. 极窄宽度 (20 列) 下不得超出 width 导致折行错乱
+	trNarrow := NewTranscript("gemini-4-argon", "antigravity")
+	trNarrow.StartTurn(cfg)
+	trNarrow.AppendThinkingDelta("investigating narrow terminal edge case with long_unbroken_identifier_token", cfg)
+	trNarrow.StartToolCall("c1", "read", `{"path":"internal/tui/transcript.go"}`, cfg)
+	trNarrow.FinishToolCall("c1", "read", `{"path":"internal/tui/transcript.go"}`, "ok", false, 10*time.Millisecond)
+	trNarrow.StartToolCall("c2", "bash", `{"command":"git status -sb"}`, cfg)
+	trNarrow.FinishToolCall("c2", "bash", `{"command":"git status -sb"}`, "clean", false, 10*time.Millisecond)
+	trNarrow.ToggleAllExpanded() // 强制展开所有群组与详情框
+	trNarrow.Items[0].Turn.Folded = false
+
+	narrowOut := ansi.Strip(trNarrow.Render(20, th, cfg, "✻"))
+	for i, line := range strings.Split(narrowOut, "\n") {
+		if w := ansi.StringWidth(line); w > 20 {
+			t.Fatalf("line %d exceeds narrow width 20 (got %d): %q\nfull:\n%s", i, w, line, narrowOut)
+		}
 	}
 }
 
@@ -1340,5 +1577,63 @@ func TestTUI_ResetSubagentViewsOnNextPrompt(t *testing.T) {
 	view := m.View()
 	if strings.Contains(view, "2:implementer") || strings.Contains(view, "Tab switch") {
 		t.Fatalf("expected subagent tab bar cleared in View, got:\n%s", view)
+	}
+}
+
+func TestTUI_PerModelThinkingSelectionAndFilterSync(t *testing.T) {
+	m := createTestMainUIModel(t, nil)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 35})
+
+	perModel := map[string]string{
+		"qoder/qmodel_38max": "xhigh",
+		"qoder/dmodel":       "high",
+	}
+	m.SetModelThinkingHandlers(
+		func(p, model string) string {
+			k := strings.ToLower(p + "/" + model)
+			if strings.Contains(model, "/") {
+				k = strings.ToLower(model)
+			}
+			if v, ok := perModel[k]; ok {
+				return v
+			}
+			return "off"
+		},
+		func(p, model, level string) error {
+			k := strings.ToLower(p + "/" + model)
+			if strings.Contains(model, "/") {
+				k = strings.ToLower(model)
+			}
+			perModel[k] = level
+			return nil
+		},
+	)
+	store := auth.NewStoreWithPath(filepath.Join(t.TempDir(), "auth.json"))
+	if err := store.Set("qoder", auth.Credential{Type: "api_key", Key: "pt-mock-key"}); err != nil {
+		t.Fatalf("store.Set failed: %v", err)
+	}
+	m.SetAuthStore(store)
+
+	// 打开 /model 弹层
+	m.inputArea.SetValue("/model")
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+
+	// 输入 dmodel 过滤后，思考选项应立即同步为 dmodel 的 off / high / max（无 medium/xhigh）
+	for _, r := range "dmodel" {
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	viewFiltered := ansi.Strip(m.View())
+	if !strings.Contains(viewFiltered, "[high]") || strings.Contains(viewFiltered, "xhigh") || strings.Contains(viewFiltered, "medium") {
+		t.Fatalf("expected filtered dmodel thinking options (off/high/max with [high] active), got:\n%s", viewFiltered)
+	}
+
+	// 按 Tab 切换 dmodel 思考档位到 max，再按 Enter 选中 dmodel
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if perModel["qoder/dmodel"] != "max" {
+		t.Fatalf("expected dmodel thinking level saved as max, got %q", perModel["qoder/dmodel"])
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.header.ThinkingLevel != "max" || m.header.ModelName != "dmodel" {
+		t.Fatalf("expected header synced to dmodel with thinking=max, got model=%q think=%q", m.header.ModelName, m.header.ThinkingLevel)
 	}
 }

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gp/internal/ai"
 )
 
 const (
@@ -20,16 +23,24 @@ const (
 
 // FooterSnapshot 为 StatusSegment.Render 提供无锁只读的底部状态栏完整快照
 type FooterSnapshot struct {
-	Cwd           string
-	GitBranch     string
-	GitDirty      bool
-	Runtime       string
-	ContextUsed   int64
-	ContextWindow int64
-	InputTokens   int64
-	OutputTokens  int64
-	CostUSD       float64
-	SessionStart  time.Time
+	Cwd            string
+	GitBranch      string
+	GitDirty       bool
+	Runtime        string
+	ContextUsed    int64
+	ContextWindow  int64
+	InputTokens    int64
+	OutputTokens   int64
+	CostUSD        float64
+	HasQuota       bool
+	QuotaLabel     string
+	QuotaUnit      string
+	QuotaUsed      float64
+	QuotaTotal     float64
+	QuotaRemaining float64
+	QuotaUnlimited bool
+	Quota          *ai.QuotaSnapshot
+	SessionStart   time.Time
 
 	// 系统内部上下文引擎指标（由 ContextMetricsMsg / CompactionDoneMsg 实时更新）
 	MetricsReady         bool
@@ -67,19 +78,27 @@ type StatusSegment struct {
 
 // FooterState 保存 Starship 风格底部状态栏所需的真实上下文信息与可注册 Segment 目录
 type FooterState struct {
-	mu            sync.RWMutex
-	refreshing    atomic.Bool
-	Cwd           string
-	GitBranch     string
-	GitDirty      bool
-	Runtime       string
-	ContextUsed   int64
-	ContextWindow int64
-	InputTokens   int64
-	OutputTokens  int64
-	CostUSD       float64
-	SessionStart  time.Time
-	LastGitCheck  time.Time
+	mu             sync.RWMutex
+	refreshing     atomic.Bool
+	Cwd            string
+	GitBranch      string
+	GitDirty       bool
+	Runtime        string
+	ContextUsed    int64
+	ContextWindow  int64
+	InputTokens    int64
+	OutputTokens   int64
+	CostUSD        float64
+	HasQuota       bool
+	QuotaLabel     string
+	QuotaUnit      string
+	QuotaUsed      float64
+	QuotaTotal     float64
+	QuotaRemaining float64
+	QuotaUnlimited bool
+	Quota          *ai.QuotaSnapshot
+	SessionStart   time.Time
+	LastGitCheck   time.Time
 
 	// 内部上下文引擎实时状态
 	MetricsReady         bool
@@ -372,13 +391,43 @@ func (f *FooterState) registerBuiltinSegments() {
 		},
 		{
 			ID:          "cost",
-			Description: "估算费用 ($0.00)",
+			Description: "配额用量 (used/total) 或估算费用",
 			Side:        StatusSideRight,
 			Priority:    45,
 			Order:       100,
 			Enabled:     true,
 			Render: func(snap FooterSnapshot, t Theme, _ UIConfig) string {
-				return t.Fg(t.Success, fmt.Sprintf("$%.2f", snap.CostUSD))
+				if snap.HasQuota {
+					totalStr := "∞"
+					if !snap.QuotaUnlimited {
+						totalStr = formatQuotaNum(snap.QuotaTotal)
+					}
+					text := formatQuotaNum(snap.QuotaUsed) + "/" + totalStr
+					if snap.QuotaUnit != "" {
+						text += " " + snap.QuotaUnit
+					}
+					if snap.QuotaLabel != "" {
+						text = snap.QuotaLabel + " " + text
+					}
+					col := t.Success
+					if !snap.QuotaUnlimited && snap.QuotaTotal > 0 {
+						ratio := snap.QuotaUsed / snap.QuotaTotal
+						if snap.QuotaRemaining <= 0 {
+							ratio = 1.0
+						}
+						switch {
+						case ratio >= 0.95:
+							col = t.Error
+						case ratio >= 0.80:
+							col = t.Warning
+						}
+					}
+					return t.Fg(col, text)
+				}
+				if snap.CostUSD > 0 {
+					return t.Fg(t.Success, fmt.Sprintf("$%.2f", snap.CostUSD))
+				}
+				return ""
 			},
 		},
 		{
@@ -536,6 +585,60 @@ func (f *FooterState) RecordCompaction(afterTokens int64) {
 	}
 }
 
+// ApplyQuota 更新或清空底部状态栏的账号配额/Credits 展示快照
+func (f *FooterState) ApplyQuota(msg QuotaUpdatedMsg) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if msg.Clear || msg.Snapshot == nil {
+		f.HasQuota = false
+		f.QuotaLabel = ""
+		f.QuotaUnit = ""
+		f.QuotaUsed = 0
+		f.QuotaTotal = 0
+		f.QuotaRemaining = 0
+		f.QuotaUnlimited = false
+		f.Quota = nil
+		return
+	}
+	s := cloneQuotaSnapshot(msg.Snapshot)
+	f.HasQuota = true
+	f.QuotaLabel = s.Label
+	f.QuotaUnit = s.Unit
+	f.QuotaUsed = s.Used
+	f.QuotaTotal = s.Total
+	f.QuotaRemaining = s.Remaining
+	f.QuotaUnlimited = s.Unlimited
+	f.Quota = s
+}
+
+// QuotaSnapshotCopy 返回当前已缓存配额快照的只读副本（供 /usage 等视图展示）
+func (f *FooterState) QuotaSnapshotCopy() *ai.QuotaSnapshot {
+	if f == nil {
+		return nil
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return cloneQuotaSnapshot(f.Quota)
+}
+
+func cloneQuotaSnapshot(s *ai.QuotaSnapshot) *ai.QuotaSnapshot {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.Buckets) > 0 {
+		cp.Buckets = append([]ai.QuotaBucket(nil), s.Buckets...)
+	}
+	return &cp
+}
+
+func formatQuotaNum(v float64) string {
+	if math.Abs(v-math.Round(v)) < 1e-6 {
+		return fmt.Sprintf("%.0f", math.Round(v))
+	}
+	return fmt.Sprintf("%.1f", v)
+}
+
 func (f *FooterState) snapshot() (FooterSnapshot, []StatusSegment) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -549,6 +652,14 @@ func (f *FooterState) snapshot() (FooterSnapshot, []StatusSegment) {
 		InputTokens:          f.InputTokens,
 		OutputTokens:         f.OutputTokens,
 		CostUSD:              f.CostUSD,
+		HasQuota:             f.HasQuota,
+		QuotaLabel:           f.QuotaLabel,
+		QuotaUnit:            f.QuotaUnit,
+		QuotaUsed:            f.QuotaUsed,
+		QuotaTotal:           f.QuotaTotal,
+		QuotaRemaining:       f.QuotaRemaining,
+		QuotaUnlimited:       f.QuotaUnlimited,
+		Quota:                cloneQuotaSnapshot(f.Quota),
 		SessionStart:         f.SessionStart,
 		MetricsReady:         f.MetricsReady,
 		TurnIndex:            f.TurnIndex,

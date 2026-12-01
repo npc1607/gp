@@ -211,9 +211,16 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 
 	ag := agent.NewAgent(tui.PrimaryAgentID, "orchestrator", prov, modelName, reg)
 	ag.SetCwd(cwd)
-	if cfg != nil && cfg.ThinkingLevel != "" {
-		ag.SetThinkingLevel(cfg.ThinkingLevel)
+	providerName := ""
+	if prov != nil {
+		providerName = prov.Name()
 	}
+	thinkingLevel := settings.DefaultThinkingLevel
+	if cfg != nil {
+		thinkingLevel = cfg.ResolveThinkingLevel(providerName, modelName)
+	}
+	thinkingLevel = ai.NormalizeThinkingLevel(ai.ResolveThinkingProfile(prov, providerName, modelName), thinkingLevel)
+	ag.SetThinkingLevel(thinkingLevel)
 
 	resLoader := resources.NewResourceLoader(cwd, homeDir)
 	if cfg != nil {
@@ -305,15 +312,11 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 		_ = extensions.RegisterToolsFiltered(reg, extReg, allowExtDiscover, allowExtDescribe, allowExtCall)
 	}
 
+	ag.SetInteractiveMode(!r.opts.Headless)
+	registerInteractivePromptContributors(ag, extReg, tui.DefaultUIConfig())
+
 	rebuildSystemPrompt := func() {
-		parts := []string{}
-		if base := strings.TrimSpace(resLoader.BuildSystemPrompt(cfg.SystemPrompt)); base != "" {
-			parts = append(parts, base)
-		}
-		if extDir := strings.TrimSpace(extReg.RenderDirectoryPrompt()); extDir != "" {
-			parts = append(parts, extDir)
-		}
-		ag.SetSystemPrompt(strings.Join(parts, "\n\n"))
+		ag.SetSystemPrompt(strings.TrimSpace(resLoader.BuildSystemPrompt(cfg.SystemPrompt)))
 	}
 	rebuildSystemPrompt()
 	if store != nil {
@@ -324,14 +327,6 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 		}
 	}
 
-	providerName := ""
-	if prov != nil {
-		providerName = prov.Name()
-	}
-	thinkingLevel := ""
-	if cfg != nil {
-		thinkingLevel = cfg.ThinkingLevel
-	}
 	header := tui.HeaderInfo{
 		AppName:       "gp",
 		Version:       "v0.1.0-alpha",
@@ -343,6 +338,37 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 		Cwd:           cwd,
 		BaseURL:       baseURL,
 		APIKey:        apiKey,
+	}
+
+	var (
+		quotaSeq      atomic.Uint64
+		latestTurnIdx atomic.Int64
+	)
+	refreshFooterQuota := func(targetProv ai.Provider, trigger string, turnIndex int) {
+		seq := quotaSeq.Add(1)
+		if p == nil {
+			return
+		}
+		prog := p
+		qc, ok := targetProv.(ai.QuotaCapable)
+		if !ok || qc == nil {
+			go func() {
+				if prog != nil {
+					prog.Send(tui.QuotaUpdatedMsg{Clear: true})
+				}
+			}()
+			return
+		}
+		go func() {
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			snap, qErr := qc.FetchQuota(qCtx)
+			if qErr != nil || snap == nil || quotaSeq.Load() != seq || prog == nil {
+				return
+			}
+			ag.RecordQuotaSnapshot(qCtx, trigger, turnIndex, snap)
+			prog.Send(tui.QuotaUpdatedMsg{Snapshot: snap})
+		}()
 	}
 
 	ag.SetEventHandler(func(ev agent.AgentEvent) {
@@ -362,6 +388,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 				Outcome:  ev.Outcome,
 				Duration: ev.Duration,
 			})
+			refreshFooterQuota(ag.GetProvider(), "turn_end", int(latestTurnIdx.Load()))
 		case agent.EventToolCallStart:
 			p.Send(tui.ToolCallStartMsg{
 				AgentID:  ev.AgentID,
@@ -394,6 +421,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 			}
 			if ev.ContextMetric != nil {
 				cm := ev.ContextMetric
+				latestTurnIdx.Store(int64(cm.TurnIndex))
 				msg.TurnIndex = cm.TurnIndex
 				msg.StrategyMode = cm.StrategyMode
 				msg.EpochID = cm.EpochID
@@ -680,6 +708,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 					return nil, err
 				}
 				ag.SetSessionTree(st)
+				latestTurnIdx.Store(0)
 				// 从 SQLite & SessionTree 回填历史会话的上下文指标（累计压缩次数、累计召回/检索次数、最近轮次快照）
 				if f := uiModel.Footer(); f != nil {
 					syncMsg := tui.ContextMetricsMsg{
@@ -695,6 +724,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 						}
 						if recent, lErr := metricStore.ListContextMetrics(sessionID, 1); lErr == nil && len(recent) > 0 {
 							cm := recent[len(recent)-1]
+							latestTurnIdx.Store(int64(cm.TurnIndex))
 							syncMsg.TurnIndex = cm.TurnIndex
 							syncMsg.StrategyMode = cm.StrategyMode
 							syncMsg.EpochID = cm.EpochID
@@ -719,17 +749,73 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 			},
 		)
 	}
-	uiModel.SetThinkingChangeHandler(func(level string) error {
-		ag.SetThinkingLevel(level)
-		if cfg != nil {
-			cfg.ThinkingLevel = level
-		}
-		return nil
-	})
 	activeProvID := auth.NormalizeProviderID(inferredProv)
+	activeProv := prov
 	activeModel := modelName
 	activeKey := apiKey
 	activeURL := baseURL
+
+	uiModel.SetThinkingChangeHandler(func(level string) error {
+		ag.SetThinkingLevel(level)
+		if cfg != nil {
+			cfg.SetThinkingLevel(activeProvID, activeModel, level)
+		}
+		return saveGlobalSettingsField(r.opts.SettingsMgr, cwd, func(g *settings.Settings) {
+			g.SetThinkingLevel(activeProvID, activeModel, level)
+		})
+	})
+	uiModel.SetModelThinkingHandlers(
+		func(p, m string) string {
+			raw := settings.DefaultThinkingLevel
+			if cfg != nil {
+				raw = cfg.ResolveThinkingLevel(p, m)
+			}
+			return ai.NormalizeThinkingLevel(ai.ResolveThinkingProfile(nil, p, m), raw)
+		},
+		func(p, m, level string) error {
+			if cfg != nil {
+				cfg.SetThinkingLevel(p, m, level)
+			}
+			normP := auth.NormalizeProviderID(p)
+			normM := strings.TrimSpace(m)
+			if _, after, ok := strings.Cut(normM, "/"); ok {
+				normM = after
+			}
+			isActive := strings.EqualFold(normM, activeModel) && (normP == "" || activeProvID == "" || normP == activeProvID)
+			if isActive {
+				ag.SetThinkingLevel(level)
+			}
+			return saveGlobalSettingsField(r.opts.SettingsMgr, cwd, func(g *settings.Settings) {
+				if isActive {
+					g.SetThinkingLevel(p, m, level)
+				} else {
+					prevGlobal := g.ThinkingLevel
+					g.SetThinkingLevel(p, m, level)
+					if prevGlobal != "" {
+						g.ThinkingLevel = prevGlobal
+					}
+				}
+			})
+		},
+	)
+
+	uiModel.SetUsageInspectHandler(func(qCtx context.Context) (string, string, *ai.QuotaSnapshot, bool, error) {
+		curProv := ag.GetProvider()
+		curModel := ag.ModelName()
+		provName := ""
+		if curProv != nil {
+			provName = curProv.Name()
+		}
+		qc, ok := curProv.(ai.QuotaCapable)
+		if !ok || qc == nil {
+			return provName, curModel, nil, false, nil
+		}
+		snap, qErr := qc.FetchQuota(qCtx)
+		if qErr == nil && snap != nil {
+			ag.RecordQuotaSnapshot(qCtx, "manual_usage", int(latestTurnIdx.Load()), snap)
+		}
+		return provName, curModel, snap, true, qErr
+	})
 
 	uiModel.SetAuthChangeHandler(func(providerID string) {
 		norm := auth.NormalizeProviderID(providerID)
@@ -742,12 +828,16 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 			}
 			if p := ai.CreateProviderFromPlugins(norm, newKey, newURL, activeModel); p != nil {
 				ag.SetProvider(p)
+				activeProv = p
 			} else if newKey != "" || newURL != "" {
-				ag.SetProvider(openai.NewProvider(newKey, newURL))
+				p := openai.NewProvider(newKey, newURL)
+				ag.SetProvider(p)
+				activeProv = p
 			}
 			activeProvID = norm
 			activeKey = newKey
 			activeURL = newURL
+			refreshFooterQuota(activeProv, "auth_change", int(latestTurnIdx.Load()))
 		}
 	})
 
@@ -775,12 +865,25 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 		if !sameProvider {
 			if p := ai.CreateProviderFromPlugins(entry.Provider, newKey, newURL, entry.ID); p != nil {
 				ag.SetProvider(p)
+				activeProv = p
 			} else if newKey != "" || newURL != "" {
-				ag.SetProvider(openai.NewProvider(newKey, newURL))
+				p := openai.NewProvider(newKey, newURL)
+				ag.SetProvider(p)
+				activeProv = p
 			}
 			activeProvID = targetProv
 			activeKey = newKey
 			activeURL = newURL
+			refreshFooterQuota(activeProv, "provider_switch", int(latestTurnIdx.Load()))
+		}
+		rawThink := settings.DefaultThinkingLevel
+		if cfg != nil {
+			rawThink = cfg.ResolveThinkingLevel(entry.Provider, entry.ID)
+		}
+		effThink := ai.NormalizeThinkingLevel(ai.ResolveThinkingProfile(activeProv, entry.Provider, entry.ID), rawThink)
+		ag.SetThinkingLevel(effThink)
+		if cfg != nil {
+			cfg.ThinkingLevel = effThink
 		}
 		if persist {
 			mgr := r.opts.SettingsMgr
@@ -796,9 +899,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 				globalCfg = settings.DefaultSettings()
 			}
 			globalCfg.Model = entry.ID
-			if cfg != nil && cfg.ThinkingLevel != "" {
-				globalCfg.ThinkingLevel = cfg.ThinkingLevel
-			}
+			globalCfg.SetThinkingLevel(entry.Provider, entry.ID, effThink)
 			if err := mgr.SaveGlobal(globalCfg); err != nil {
 				return fmt.Errorf("save default model: %w", err)
 			}
@@ -840,6 +941,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 	})
 
 	p = tea.NewProgram(uiModel, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	refreshFooterQuota(prov, "startup", 0)
 	tools.SetUIEventSender(func(msg any) {
 		if p != nil {
 			p.Send(msg)

@@ -3,6 +3,8 @@ package tui
 import (
 	"time"
 
+	"gp/internal/ai"
+
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -145,6 +147,21 @@ type CompactionDoneMsg struct {
 	BeforeTokens int64
 	AfterTokens  int64
 	Err          error
+}
+
+// QuotaUpdatedMsg 异步刷新 Provider 配额/Credits 用量结果
+type QuotaUpdatedMsg struct {
+	Snapshot *ai.QuotaSnapshot
+	Clear    bool
+}
+
+// UsageInspectMsg /usage 斜杠命令异步查询的当前厂商配额与明细结果
+type UsageInspectMsg struct {
+	Provider  string
+	Model     string
+	Snapshot  *ai.QuotaSnapshot
+	Supported bool
+	Err       error
 }
 
 // tickEvery creates a tea.Cmd that dispatches a TickMsg after the given duration.

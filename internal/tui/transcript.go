@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // HitKind 标识可点击折叠/展开的交互区域类型
@@ -22,6 +24,8 @@ const (
 type HitRegion struct {
 	StartLine int
 	EndLine   int
+	StartCol  int // 0 表示整行命中；与 EndCol 配合支持单行左右分区点击
+	EndCol    int
 	Kind      HitKind
 	TurnIdx   int
 	GroupIdx  int
@@ -31,11 +35,12 @@ type HitRegion struct {
 
 // TranscriptItem 标识对话记录中的顶层条目
 type TranscriptItem struct {
-	Kind    string // "user" | "turn" | "error" | "notice"
+	Kind    string // "user" | "turn" | "error" | "notice" | "usage"
 	User    *UserItem
 	Turn    *TurnItem
 	ErrItem *ErrorItem
 	Notice  string
+	Usage   *UsageReportItem
 }
 
 type UserItem struct {
@@ -161,6 +166,16 @@ func (tr *Transcript) AddNotice(msg string) {
 	tr.Items = append(tr.Items, &TranscriptItem{
 		Kind:   "notice",
 		Notice: msg,
+	})
+}
+
+func (tr *Transcript) AddUsageCard(u *UsageReportItem) {
+	if u == nil {
+		return
+	}
+	tr.Items = append(tr.Items, &TranscriptItem{
+		Kind:  "usage",
+		Usage: u,
 	})
 }
 
@@ -418,10 +433,17 @@ func (tr *Transcript) ToggleLatestThinking() {
 
 // HandleClick 根据点击行号命中折叠/展开目标
 func (tr *Transcript) HandleClick(lineIdx int) bool {
+	return tr.HandleClickAt(lineIdx, -1)
+}
+
+// HandleClickAt 根据点击行号与列号命中折叠/展开目标（colIdx < 0 时忽略列分区）
+func (tr *Transcript) HandleClickAt(lineIdx, colIdx int) bool {
 	// 从内层往外层匹配（Tool -> Group -> Thinking -> Turn）
 	for _, hr := range slices.Backward(tr.HitRegions) {
-
 		if lineIdx < hr.StartLine || lineIdx > hr.EndLine {
+			continue
+		}
+		if colIdx >= 0 && hr.EndCol > hr.StartCol && (colIdx < hr.StartCol || colIdx >= hr.EndCol) {
 			continue
 		}
 		if hr.TurnIdx < 0 || hr.TurnIdx >= len(tr.Items) || tr.Items[hr.TurnIdx].Kind != "turn" {
@@ -480,6 +502,9 @@ func (tr *Transcript) Render(width int, t Theme, cfg UIConfig, spinnerGlyph stri
 			for _, nl := range strings.Split(item.Notice, "\n") {
 				lines = append(lines, " "+t.Fg(t.Success, nl))
 			}
+			lines = append(lines, "")
+		case "usage":
+			lines = append(lines, renderUsageCard(item.Usage, width, t, cfg)...)
 			lines = append(lines, "")
 		case "turn":
 			turnLines := tr.renderTurnItem(idx, item.Turn, len(lines), width, t, cfg, spinnerGlyph)
@@ -578,14 +603,29 @@ func (tr *Transcript) renderTurnItem(turnIdx int, turn *TurnItem, baseLine int, 
 	hasProc := turn.hasProcess()
 	assistantColor := t.MessageColor("assistant")
 
-	// 找到最后一个非空文本步骤作为 final reply 候选
+	// 找到最后一个非空文本步骤作为 final reply 候选，以及运行中的最后一个非空步骤
 	finalStepIdx := -1
+	lastLiveStepIdx := -1
 	if turn.Outcome != "running" {
 		for j, v := range slices.Backward(turn.Steps) {
-			if v.Kind == "text" && strings.TrimSpace(v.Text) != "" {
+			if v.Kind == "text" && strings.TrimSpace(v.Text) == "" {
+				continue
+			}
+			if v.Kind == "text" {
 				finalStepIdx = j
 				break
 			}
+		}
+	} else {
+		for j, v := range slices.Backward(turn.Steps) {
+			if v.Kind == "text" && strings.TrimSpace(v.Text) == "" {
+				continue
+			}
+			if v.Kind == "thinking" && (!cfg.ShowThinking || strings.TrimSpace(v.Thinking) == "") {
+				continue
+			}
+			lastLiveStepIdx = j
+			break
 		}
 	}
 
@@ -608,15 +648,33 @@ func (tr *Transcript) renderTurnItem(turnIdx int, turn *TurnItem, baseLine int, 
 		}
 	}
 
-	// 展开态：若有流程，左侧绘制贯穿到 final reply 边框的 rail (`│`)
+	// 展开态：若有流程，左侧第 0 列绘制贯穿到 final reply 左边框 (`├`) 的 rail (`│`)
 	railActive := hasProc && cfg.CollapseTurns != "off"
 	railPrefix := ""
 	innerW := width
 	if railActive {
-		railPrefix = " " + t.Fg(assistantColor, "│")
-		innerW = width - 2
+		railPrefix = t.Fg(assistantColor, "│")
+		innerW = width - 1
 	}
 
+	hasLeadingProcess := false
+	for idx, st := range turn.Steps {
+		if idx == finalStepIdx {
+			break
+		}
+		if (st.Kind == "thinking" && cfg.ShowThinking && strings.TrimSpace(st.Thinking) != "") ||
+			st.Kind == "group" || st.Kind == "tool_box" ||
+			(st.Kind == "text" && strings.TrimSpace(st.Text) != "") {
+			hasLeadingProcess = true
+			break
+		}
+	}
+	if railActive && hasLeadingProcess {
+		out = append(out, railPrefix)
+	}
+
+	emittedProcess := false
+	lastRenderedKind := ""
 	for stepIdx, st := range turn.Steps {
 		if stepIdx == finalStepIdx && cfg.FinalReplyStyle != "off" {
 			replyLines := renderFinalReply(st.Text, turn, width, t, cfg, railActive)
@@ -629,12 +687,25 @@ func (tr *Transcript) renderTurnItem(turnIdx int, turn *TurnItem, baseLine int, 
 			if !cfg.ShowThinking || strings.TrimSpace(st.Thinking) == "" {
 				continue
 			}
+			activeThinking := turn.Outcome == "running" && stepIdx == lastLiveStepIdx
+			if emittedProcess {
+				if railActive {
+					out = append(out, railPrefix)
+				} else {
+					out = append(out, "")
+				}
+			}
 			startL := baseLine + len(out)
-			activeThinking := turn.Outcome == "running" && stepIdx == len(turn.Steps)-1
-			thinkLines := renderThinkingStep(st, innerW, t, cfg, activeThinking, spinnerGlyph)
+			thinkW := innerW
+			thinkPad := ""
+			if (st.ThinkOpen || activeThinking) && railActive {
+				thinkW = max(innerW-2, 12)
+				thinkPad = "  "
+			}
+			thinkLines := renderThinkingStep(st, thinkW, t, cfg, activeThinking, spinnerGlyph)
 			for _, tl := range thinkLines {
 				if railActive {
-					out = append(out, railPrefix+tl)
+					out = append(out, railPrefix+thinkPad+tl)
 				} else {
 					out = append(out, tl)
 				}
@@ -646,10 +717,15 @@ func (tr *Transcript) renderTurnItem(turnIdx int, turn *TurnItem, baseLine int, 
 				TurnIdx:   turnIdx,
 				StepIdx:   stepIdx,
 			})
+			emittedProcess = true
+			lastRenderedKind = "thinking"
 
 		case "text":
 			if strings.TrimSpace(st.Text) == "" {
 				continue
+			}
+			if emittedProcess && railActive {
+				out = append(out, railPrefix)
 			}
 			mdLines := RenderMarkdownWithCodeBlocks(st.Text, innerW-1, t, cfg, assistantColor, false)
 			for _, ml := range mdLines {
@@ -659,12 +735,23 @@ func (tr *Transcript) renderTurnItem(turnIdx int, turn *TurnItem, baseLine int, 
 					out = append(out, " "+ml)
 				}
 			}
+			emittedProcess = true
+			lastRenderedKind = "text"
 
 		case "group":
-			gLines := tr.renderToolGroup(turnIdx, stepIdx, st.Group, baseLine+len(out), innerW, t, cfg, spinnerGlyph, railPrefix)
+			attached := lastRenderedKind == "thinking"
+			if !attached && emittedProcess && railActive {
+				out = append(out, railPrefix)
+			}
+			gLines := tr.renderToolGroup(turnIdx, stepIdx, st.Group, baseLine+len(out), innerW, t, cfg, spinnerGlyph, railPrefix, attached)
 			out = append(out, gLines...)
+			emittedProcess = true
+			lastRenderedKind = "group"
 
 		case "tool_box":
+			if emittedProcess && lastRenderedKind != "thinking" && railActive {
+				out = append(out, railPrefix)
+			}
 			startL := baseLine + len(out)
 			boxW := innerW
 			if railActive {
@@ -685,6 +772,8 @@ func (tr *Transcript) renderTurnItem(turnIdx int, turn *TurnItem, baseLine int, 
 				TurnIdx:   turnIdx,
 				StepIdx:   stepIdx,
 			})
+			emittedProcess = true
+			lastRenderedKind = "tool_box"
 		}
 	}
 
@@ -806,11 +895,35 @@ func (tr *Transcript) formatTurnSummary(turn *TurnItem, width int, t Theme, cfg 
 		}
 	}
 
+	llmDur := max(total-totalToolDur, 0)
+	pIcon := ProviderIcon(turn.Provider, turn.Model, cfg.Icons)
+
+	// 展开态 / 运行中：用柔和水平线把状态与右侧统计拉开，顶部视觉更清爽
+	if !turn.Folded {
+		left := markerPart + " " + t.Fg(assistantColor, fmt.Sprintf("%s %s", verb, formatShortDuration(total)))
+		if failedCount > 0 {
+			left += t.Fg(t.Muted, " · ") + t.Fg(t.Error, fmt.Sprintf("%d failed", failedCount))
+		}
+		var rightParts []string
+		if pIcon != "" {
+			rightParts = append(rightParts, t.Fg(t.Muted, fmt.Sprintf("%s LLM %s", pIcon, formatShortDuration(llmDur))))
+		} else {
+			rightParts = append(rightParts, t.Fg(t.Muted, fmt.Sprintf("LLM %s", formatShortDuration(llmDur))))
+		}
+		if totalToolDur > 0 {
+			rightParts = append(rightParts, t.Fg(t.Muted, fmt.Sprintf("tools %s", formatShortDuration(totalToolDur))))
+		}
+		right := strings.Join(rightParts, t.Fg(t.Muted, " · "))
+		ruleW := width - VisibleWidth(left) - 2 - VisibleWidth(right)
+		if ruleW >= 4 {
+			return left + " " + t.Fg(t.BorderMuted, strings.Repeat("─", ruleW)) + " " + right
+		}
+		return ClipToWidth(left+t.Fg(t.Muted, " · ")+right, width, "…")
+	}
+
 	if failedCount > 0 {
 		parts = append(parts, t.Fg(t.Error, fmt.Sprintf("%d failed", failedCount)))
 	}
-	llmDur := max(total-totalToolDur, 0)
-	pIcon := ProviderIcon(turn.Provider, turn.Model, cfg.Icons)
 	if pIcon != "" {
 		parts = append(parts, t.Fg(t.Muted, fmt.Sprintf("%s LLM %s", pIcon, formatShortDuration(llmDur))))
 	} else {
@@ -849,7 +962,7 @@ func (tr *Transcript) formatTurnSummary(turn *TurnItem, width int, t Theme, cfg 
 	}
 
 	sep := t.Fg(t.Muted, " · ")
-	return ClipToWidth(" "+strings.Join(parts, sep), width, "…")
+	return ClipToWidth(strings.Join(parts, sep), width, "…")
 }
 
 // clipTailToWidth 从尾部截取适应预算宽度的实时文本，超出时前置省略号（CJK 宽字符安全）
@@ -882,6 +995,70 @@ func clipTailToWidth(s string, budget int) string {
 	return "… " + tail
 }
 
+// clipAtWordBoundary 按句末或词边界柔和截断文本，避免英文单词被腰斩（CJK 安全）
+func clipAtWordBoundary(s string, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
+	if VisibleWidth(s) <= budget {
+		return s
+	}
+	if budget <= 2 {
+		return "…"
+	}
+	runes := []rune(s)
+	limit := budget - 1 // 预留 "…"
+	w := 0
+	cut := 0
+	lastSpace := -1
+	lastPunct := -1
+	for i, r := range runes {
+		rw := VisibleWidth(string(r))
+		if w+rw > limit {
+			break
+		}
+		w += rw
+		cut = i + 1
+		if r == ' ' {
+			lastSpace = i
+		}
+		if (r == '.' || r == '!' || r == '?' || r == ';' || r == '。' || r == '！' || r == '？' || r == '；') && w >= limit/2 {
+			lastPunct = i + 1
+		}
+	}
+	if lastPunct > 0 {
+		return strings.TrimSpace(string(runes[:lastPunct]))
+	}
+	if lastSpace > 0 && VisibleWidth(string(runes[:lastSpace])) >= limit/2 {
+		return strings.TrimRight(string(runes[:lastSpace]), " ") + "…"
+	}
+	if cut == 0 {
+		return "…"
+	}
+	return strings.TrimRight(string(runes[:cut]), " ") + "…"
+}
+
+// wrapThinkingText 按段落拆分后逐段软换行，确保返回值绝不包含原始换行符
+func wrapThinkingText(raw string, width int, t Theme) []string {
+	raw = strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
+	if raw == "" {
+		return nil
+	}
+	paras := strings.Split(raw, "\n")
+	var out []string
+	for _, p := range paras {
+		p = strings.TrimRight(p, " \t")
+		if strings.TrimSpace(p) == "" {
+			if len(out) > 0 && out[len(out)-1] != "" {
+				out = append(out, "")
+			}
+			continue
+		}
+		out = append(out, wrapStyledLine(t.ItalicFg(t.Muted, p), width)...)
+	}
+	return out
+}
+
 func renderThinkingStep(st *TurnStep, width int, t Theme, cfg UIConfig, activeThinking bool, pulseGlyph string) []string {
 	ic := ThinkingIcon(cfg.Icons)
 	dur := st.ThinkDur
@@ -891,7 +1068,7 @@ func renderThinkingStep(st *TurnStep, width int, t Theme, cfg UIConfig, activeTh
 
 	if st.ThinkOpen {
 		var label string
-		borderColor := t.Border
+		borderColor := t.BorderMuted
 		if activeThinking {
 			borderColor = t.Thinking
 			label = t.BoldFg(t.Thinking, "thinking")
@@ -912,45 +1089,118 @@ func renderThinkingStep(st *TurnStep, width int, t Theme, cfg UIConfig, activeTh
 				label = t.Fg(t.Thinking, ic) + " " + label
 			}
 		}
-		body := wrapStyledLine(t.ItalicFg(t.Muted, strings.TrimSpace(st.Thinking)), width-4)
+		cardW := max(width, 12)
+		body := wrapThinkingText(st.Thinking, max(cardW-4, 6), t)
+		if len(body) == 0 {
+			body = []string{""}
+		}
 		for i := range body {
 			body[i] = " " + body[i]
 		}
-		return DrawFrame(body, width, t, borderColor, label, "left", 1)
+		return DrawFrame(body, cardW, t, borderColor, label, "left", 1)
 	}
 
-	flat := strings.Join(strings.Fields(st.Thinking), " ")
 	if activeThinking {
-		// 思考进行中：左侧使用克制呼吸点，右侧展示最新尾部实时摘要
-		head := t.Fg(t.Thinking, "thinking")
+		// 方案 A 聚焦舞台：进行中的思考以圆角微卡片呈现最新 3 行自然折行内容
+		label := t.BoldFg(t.Thinking, "thinking")
 		if dur >= 500*time.Millisecond {
-			head += " " + t.Fg(t.Muted, formatShortDuration(dur))
+			label += " " + t.Fg(t.Muted, "· "+formatShortDuration(dur))
 		}
 		if pulseGlyph != "" {
-			head = pulseGlyph + " " + head
+			label = pulseGlyph + " " + label
 		} else if ic != "" {
-			head = t.Fg(t.Thinking, ic) + " " + head
+			label = t.Fg(t.Thinking, ic) + " " + label
 		}
-		budget := max(width-VisibleWidth(head)-4, 8)
-		preview := clipTailToWidth(flat, budget)
-		return []string{" " + head + "  " + t.ItalicFg(t.Muted, preview)}
+		cardW := max(width, 12)
+		innerW := max(cardW-4, 6)
+		wrapped := wrapThinkingText(st.Thinking, innerW, t)
+		const maxStageLines = 3
+		if len(wrapped) > maxStageLines {
+			wrapped = slices.Clone(wrapped[len(wrapped)-maxStageLines:])
+			for len(wrapped) > 1 && strings.TrimSpace(ansi.Strip(wrapped[0])) == "" {
+				wrapped = wrapped[1:]
+			}
+			plainFirst := strings.TrimLeft(ansi.Strip(wrapped[0]), " ")
+			wrapped[0] = t.Fg(t.Dim, "… ") + t.ItalicFg(t.Muted, ClipToWidth(plainFirst, max(innerW-2, 4), ""))
+		}
+		if len(wrapped) == 0 {
+			wrapped = []string{""}
+		}
+		for i := range wrapped {
+			wrapped[i] = " " + wrapped[i]
+		}
+		return DrawFrame(wrapped, cardW, t, t.Thinking, label, "left", 1)
 	}
 
-	// 思考已完成：静谧收束态（◇ thought 2.4s + 开头摘要）
+	// 方案 B 树状思考节点：◇ thought · 2.1s + 柔和居中竖线 `│`（与 ◇ 及下方 └─ 同一中轴对齐）
 	head := t.Fg(t.Muted, "thought")
 	if dur > 0 {
-		head += " " + t.Fg(t.Muted, formatShortDuration(dur))
+		head += " " + t.Fg(t.Dim, "· "+formatShortDuration(dur))
 	}
 	if ic != "" {
 		head = t.Fg(t.Thinking, ic) + " " + head
 	}
-	budget := max(width-VisibleWidth(head)-4, 8)
-	preview := ClipToWidth(flat, budget, "…")
-	return []string{" " + head + "  " + t.ItalicFg(t.Dim, preview)}
+	lines := []string{"  " + head}
+
+	flat := strings.Join(strings.Fields(st.Thinking), " ")
+	if flat != "" {
+		quoteColor := LerpColor(t.BorderMuted, t.Thinking, 0.45)
+		quoteRail := t.Fg(quoteColor, "│") + " "
+		bodyW := max(width-4, 12) // "  │ " 占 4 列
+		wrapped := wrapStyledLine(t.ItalicFg(t.Muted, flat), bodyW)
+		if len(wrapped) > 2 {
+			wrapped = wrapped[:2]
+			plain2 := strings.TrimSpace(ansi.Strip(wrapped[1]))
+			clipped := clipAtWordBoundary(plain2, max(bodyW-1, 8))
+			if !strings.HasSuffix(clipped, "…") {
+				clipped += "…"
+			}
+			wrapped[1] = t.ItalicFg(t.Muted, clipped)
+		}
+		for _, wl := range wrapped {
+			lines = append(lines, "  "+quoteRail+wl)
+		}
+	}
+	return lines
 }
 
-func (tr *Transcript) renderToolGroup(turnIdx, stepIdx int, g *ToolGroup, baseLine int, width int, t Theme, cfg UIConfig, spinnerGlyph, outerRail string) []string {
+func (tr *Transcript) renderToolGroup(turnIdx, stepIdx int, g *ToolGroup, baseLine int, width int, t Theme, cfg UIConfig, spinnerGlyph, outerRail string, attachedToThought bool) []string {
 	var out []string
+	if g == nil || len(g.Tools) == 0 {
+		return out
+	}
+
+	// 单次工具调用免包一层 `▸ 1 call`，紧跟思考时用 `└─` 树枝挂接
+	if len(g.Tools) == 1 && !g.Open {
+		tc := g.Tools[0]
+		rowStart := baseLine
+		lead := "  "
+		boxLead := "  "
+		rowW := max(width-2, 8)
+		if attachedToThought {
+			lead = "  " + t.Fg(t.BorderMuted, "└─") + " "
+			boxLead = "     "
+			rowW = max(width-5, 8)
+		}
+		row := formatToolRow(tc, rowW, t, cfg, spinnerGlyph)
+		out = append(out, outerRail+ClipToWidth(lead+row, width, "…"))
+		if tc.Expanded {
+			boxLines := tr.renderToolBox(tc, max(width-len(boxLead), 16), t, cfg, spinnerGlyph)
+			for _, bl := range boxLines {
+				out = append(out, outerRail+ClipToWidth(boxLead+bl, width, ""))
+			}
+		}
+		tr.HitRegions = append(tr.HitRegions, HitRegion{
+			StartLine: rowStart,
+			EndLine:   baseLine + len(out) - 1,
+			Kind:      HitTool,
+			TurnIdx:   turnIdx,
+			StepIdx:   stepIdx,
+			ToolIdx:   0,
+		})
+		return out
+	}
+
 	glyph := "▸"
 	if g.Open {
 		glyph = "▾"
@@ -1008,7 +1258,13 @@ func (tr *Transcript) renderToolGroup(turnIdx, stepIdx int, g *ToolGroup, baseLi
 		parts = append(parts, t.Fg(t.Muted, formatShortDuration(totalDur)))
 	}
 
-	headerLine := ClipToWidth(" "+strings.Join(parts, t.Fg(t.Muted, " · ")), width, "…")
+	headPrefix := "  "
+	childIndent := "  "
+	if attachedToThought {
+		headPrefix = "  " + t.Fg(t.BorderMuted, "└─") + " "
+		childIndent = "     "
+	}
+	headerLine := ClipToWidth(headPrefix+strings.Join(parts, t.Fg(t.Muted, " · ")), width, "…")
 	tr.HitRegions = append(tr.HitRegions, HitRegion{
 		StartLine: baseLine,
 		EndLine:   baseLine,
@@ -1018,18 +1274,35 @@ func (tr *Transcript) renderToolGroup(turnIdx, stepIdx int, g *ToolGroup, baseLi
 	})
 	out = append(out, outerRail+headerLine)
 
-	gutter := " " + t.Fg(t.BorderMuted, "│") + " "
+	lastVisibleIdx := -1
+	for toolIdx, tc := range g.Tools {
+		if g.Open || tc.Pending {
+			lastVisibleIdx = toolIdx
+		}
+	}
+
 	for toolIdx, tc := range g.Tools {
 		if !g.Open && !tc.Pending {
 			continue
 		}
+		isLast := toolIdx == lastVisibleIdx
+		branchGlyph := "├─"
+		contGlyph := "│ "
+		if isLast {
+			branchGlyph = "└─"
+			contGlyph = "  "
+		}
+		gutter := childIndent + t.Fg(t.BorderMuted, branchGlyph) + " "
+		boxGutter := childIndent + t.Fg(t.BorderMuted, contGlyph) + " "
+		gutterW := len(childIndent) + 3
+
 		rowStart := baseLine + len(out)
-		row := formatToolRow(tc, width-3, t, cfg, spinnerGlyph)
-		out = append(out, outerRail+gutter+row)
+		row := formatToolRow(tc, max(width-gutterW, 8), t, cfg, spinnerGlyph)
+		out = append(out, outerRail+ClipToWidth(gutter+row, width, "…"))
 		if tc.Expanded {
-			boxLines := tr.renderToolBox(tc, width-4, t, cfg, spinnerGlyph)
+			boxLines := tr.renderToolBox(tc, max(width-gutterW, 16), t, cfg, spinnerGlyph)
 			for _, bl := range boxLines {
-				out = append(out, outerRail+gutter+bl)
+				out = append(out, outerRail+ClipToWidth(boxGutter+bl, width, ""))
 			}
 		}
 		tr.HitRegions = append(tr.HitRegions, HitRegion{

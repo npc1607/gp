@@ -23,6 +23,7 @@ var BuiltinSlashCommands = []SlashCommand{
 	{Name: "/login", Usage: "/login [qoder|deepseek]", Description: "登录并保存 Provider 凭证到 ~/.gp/auth.db"},
 	{Name: "/logout", Usage: "/logout [provider]", Description: "注销并清除已保存的 Provider 凭证"},
 	{Name: "/zentui", Usage: "/zentui preset opencode|rail|minimalist", Description: "实时切换编辑器、用户消息与状态栏样式预设"},
+	{Name: "/usage", Usage: "/usage", Description: "查看当前模型厂商配额分桶明细（个人包 / 组织共享池）与会话 Token 用量"},
 	{Name: "/statusline", Usage: "/statusline [list|toggle|on|off|reset] [id]", Description: "查看或开关底部状态栏已注册的系统内部上下文指标"},
 	{Name: "/copy", Usage: "/copy [all]", Description: "复制最近一条助手回复（或 /copy all 复制全部对话）到剪贴板"},
 	{Name: "/mouse", Usage: "/mouse [on|off]", Description: "开关 TUI 鼠标模式（关闭后使用终端原生选区）"},
