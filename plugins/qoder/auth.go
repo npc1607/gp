@@ -27,6 +27,7 @@ type realmEndpoint struct {
 	Name    string
 	OpenAPI string
 	Gateway string
+	Website string
 	UA      string
 }
 
@@ -35,19 +36,24 @@ var defaultRealms = []realmEndpoint{
 		Name:    "intl",
 		OpenAPI: "https://openapi.qoder.sh",
 		Gateway: "https://api2.qoder.sh",
+		Website: "https://qoder.com",
 		UA:      "Qoder/1.1.75",
 	},
 	{
 		Name:    "cn",
 		OpenAPI: "https://openapi.qoder.com.cn",
 		Gateway: "https://gateway.qoder.com.cn",
+		Website: "https://qoder.com.cn",
 		UA:      "QoderWork/1.1.75",
 	},
 }
 
 type exchangedAuth struct {
 	Session *cosySession
+	OpenAPI string
 	Gateway string
+	Website string
+	UA      string
 	Realm   string
 	Expires time.Time
 }
@@ -140,7 +146,10 @@ func exchangePAT(ctx context.Context, client *http.Client, pat string, realms []
 		}
 		return &exchangedAuth{
 			Session: sess,
+			OpenAPI: r.OpenAPI,
 			Gateway: r.Gateway,
+			Website: r.Website,
+			UA:      r.UA,
 			Realm:   r.Name,
 			Expires: resolveExpiry(time.Now(), ex.ExpiresIn, ex.ExpiresInMs),
 		}, nil

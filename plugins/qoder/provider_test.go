@@ -222,17 +222,17 @@ func TestQoderProvider_MapsCacheUsageFields(t *testing.T) {
 		wantCacheWrite int64
 	}{
 		{
-			name:          "prompt_tokens_details_cached_tokens",
-			usageJSON:     `{"prompt_tokens":180000,"completion_tokens":50,"total_tokens":180050,"prompt_tokens_details":{"cached_tokens":150000,"cache_creation_tokens":1200}}`,
-			wantIn:        180000,
-			wantCacheRead: 150000,
+			name:           "prompt_tokens_details_cached_tokens",
+			usageJSON:      `{"prompt_tokens":180000,"completion_tokens":50,"total_tokens":180050,"prompt_tokens_details":{"cached_tokens":150000,"cache_creation_tokens":1200}}`,
+			wantIn:         180000,
+			wantCacheRead:  150000,
 			wantCacheWrite: 1200,
 		},
 		{
-			name:          "anthropic_or_gateway_cache_fields",
-			usageJSON:     `{"prompt_tokens":12000,"completion_tokens":40,"total_tokens":12040,"cache_read_input_tokens":9500,"cache_creation_input_tokens":2000}`,
-			wantIn:        12000,
-			wantCacheRead: 9500,
+			name:           "anthropic_or_gateway_cache_fields",
+			usageJSON:      `{"prompt_tokens":12000,"completion_tokens":40,"total_tokens":12040,"cache_read_input_tokens":9500,"cache_creation_input_tokens":2000}`,
+			wantIn:         12000,
+			wantCacheRead:  9500,
 			wantCacheWrite: 2000,
 		},
 		{
@@ -266,6 +266,70 @@ func TestQoderProvider_MapsCacheUsageFields(t *testing.T) {
 			}
 			if gotUsage.InputTokens != tc.wantIn || gotUsage.CacheReadTokens != tc.wantCacheRead || gotUsage.CacheWriteTokens != tc.wantCacheWrite {
 				t.Fatalf("got usage %+v, want in=%d read=%d write=%d", *gotUsage, tc.wantIn, tc.wantCacheRead, tc.wantCacheWrite)
+			}
+		})
+	}
+}
+
+func TestQoderProvider_ReasoningEffortAndModelMeta(t *testing.T) {
+	p := NewProvider("pt-mock-pat")
+	authInfo := &exchangedAuth{
+		Session: &cosySession{UserType: "personal_standard"},
+	}
+
+	// 1. ThinkingProfile 随模型不同而异
+	q38 := ai.ResolveThinkingProfile(p, "qoder", "qmodel_38max")
+	if got := strings.Join(q38.OptionIDs(), ","); got != "off,low,medium,xhigh" {
+		t.Fatalf("qmodel_38max options = %q, want off,low,medium,xhigh", got)
+	}
+	dm := ai.ResolveThinkingProfile(nil, "qoder", "dmodel")
+	if got := strings.Join(dm.OptionIDs(), ","); got != "off,high,max" {
+		t.Fatalf("dmodel options = %q, want off,high,max", got)
+	}
+
+	// 2. 不支持的档位自动最近邻归一化，避免上游静默忽略；off 显式发送 "none"
+	cases := []struct {
+		model         string
+		thinkingLevel string
+		wantEffort    any
+		wantReasoning bool
+		wantDisplay   string
+		wantMaxInput  int
+	}{
+		{"qmodel_38max", "high", "xhigh", true, "Qwen3.8-Max", 180000},
+		{"qmodel_38max", "off", "none", false, "Qwen3.8-Max", 180000},
+		{"dmodel", "low", "high", true, "DeepSeek-V4-Pro", 1000000},
+		{"dfmodel", "medium", "high", true, "DeepSeek-Flash", 1000000},
+		{"qmodel_latest", "high", nil, true, "Qwen3.7-Max", 1000000},
+		{"qmodel_latest", "off", "none", false, "Qwen3.7-Max", 1000000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.model+"_"+tc.thinkingLevel, func(t *testing.T) {
+			key := ResolveModelKey(tc.model)
+			body := p.buildBody(authInfo, &ai.ChatRequest{
+				Model:         tc.model,
+				ThinkingLevel: tc.thinkingLevel,
+				Messages:      []ai.Message{ai.NewUserMessage("hi")},
+			}, key)
+
+			params, _ := body["parameters"].(map[string]any)
+			if got := params["reasoning_effort"]; got != tc.wantEffort {
+				t.Fatalf("parameters.reasoning_effort = %v, want %v", got, tc.wantEffort)
+			}
+			mc, _ := body["model_config"].(map[string]any)
+			if mc["is_reasoning"] != tc.wantReasoning {
+				t.Fatalf("model_config.is_reasoning = %v, want %v", mc["is_reasoning"], tc.wantReasoning)
+			}
+			if mc["display_name"] != tc.wantDisplay {
+				t.Fatalf("model_config.display_name = %v, want %q", mc["display_name"], tc.wantDisplay)
+			}
+			if mc["max_input_tokens"] != tc.wantMaxInput {
+				t.Fatalf("model_config.max_input_tokens = %v, want %d", mc["max_input_tokens"], tc.wantMaxInput)
+			}
+			biz, _ := body["business"].(map[string]any)
+			if biz["model_key"] != key {
+				t.Fatalf("business.model_key = %v, want %q", biz["model_key"], key)
 			}
 		})
 	}

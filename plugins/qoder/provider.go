@@ -15,7 +15,11 @@ import (
 	"gp/internal/ai"
 )
 
-var _ ai.Provider = (*Provider)(nil)
+var (
+	_ ai.Provider        = (*Provider)(nil)
+	_ ai.ThinkingCapable = (*Provider)(nil)
+	_ ai.QuotaCapable    = (*Provider)(nil)
+)
 
 const chatPath = "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
 
@@ -29,9 +33,10 @@ type Provider struct {
 	httpClient *http.Client
 	realms     []realmEndpoint
 
-	mu        sync.Mutex
-	cached    *exchangedAuth
-	sessionID string
+	mu          sync.Mutex
+	cached      *exchangedAuth
+	sessionID   string
+	quotaSource *[2]string // 记住当前 realm 探测成功的 [host, path]
 
 	authErr   error
 	authErrAt time.Time
@@ -64,6 +69,11 @@ func (p *Provider) SetRealms(r []realmEndpoint) {
 // Name 返回 Provider 标识
 func (p *Provider) Name() string {
 	return "qoder"
+}
+
+// ThinkingProfile 返回指定 Qoder 模型支持的思考深度档位配置
+func (p *Provider) ThinkingProfile(modelName string) ai.ThinkingProfile {
+	return ThinkingProfileForModel(modelName)
 }
 
 func (p *Provider) getAuth(ctx context.Context, forceRefresh bool) (*exchangedAuth, error) {
@@ -114,12 +124,7 @@ func (p *Provider) StreamChat(ctx context.Context, req *ai.ChatRequest) (<-chan 
 }
 
 func (p *Provider) doChatRequest(ctx context.Context, authInfo *exchangedAuth, req *ai.ChatRequest) (*http.Response, error) {
-	modelKey := strings.TrimSpace(req.Model)
-	modelKey = strings.TrimPrefix(modelKey, "qoder/")
-	modelKey = strings.TrimPrefix(modelKey, "qcorder/")
-	if modelKey == "" {
-		modelKey = "auto"
-	}
+	modelKey := ResolveModelKey(req.Model)
 
 	bodyMap := p.buildBody(authInfo, req, modelKey)
 	plainJSON, err := json.Marshal(bodyMap)
@@ -216,7 +221,19 @@ func (p *Provider) buildBody(authInfo *exchangedAuth, req *ai.ChatRequest, model
 		params["temperature"] = *req.Temperature
 	}
 
-	isReasoning := req.ThinkingLevel != "" && req.ThinkingLevel != "off"
+	meta, _ := LookupModelMeta(modelKey)
+	wireEffort, isReasoning := NormalizeReasoningEffort(modelKey, req.ThinkingLevel)
+	if wireEffort != "" {
+		params["reasoning_effort"] = wireEffort
+	}
+	displayName := meta.DisplayName
+	if displayName == "" {
+		displayName = modelKey
+	}
+	maxInputTokens := meta.MaxInputTokens
+	if maxInputTokens <= 0 {
+		maxInputTokens = 200000
+	}
 
 	body := map[string]any{
 		"request_id":       reqID,
@@ -258,25 +275,26 @@ func (p *Provider) buildBody(authInfo *exchangedAuth, req *ai.ChatRequest, model
 			},
 		},
 		"model_config": map[string]any{
-			"key":               modelKey,
-			"display_name":      modelKey,
-			"model":             "",
-			"format":            "openai",
-			"is_vl":             false,
-			"is_reasoning":      isReasoning,
-			"api_key":           "",
-			"url":               "",
-			"source":            "system",
-			"max_input_tokens":  200000,
+			"key":              modelKey,
+			"display_name":     displayName,
+			"model":            "",
+			"format":           "openai",
+			"is_vl":            meta.IsVL,
+			"is_reasoning":     isReasoning,
+			"api_key":          "",
+			"url":              "",
+			"source":           "system",
+			"max_input_tokens": maxInputTokens,
 		},
 		"business": map[string]any{
-			"product":  "cli",
-			"version":  "1.1.75",
-			"type":     "agent",
-			"id":       randomUUID(),
-			"name":     lastPrompt,
-			"begin_at": time.Now().UnixMilli(),
-			"stage":    "start",
+			"product":   "cli",
+			"version":   "1.1.75",
+			"type":      "agent",
+			"id":        randomUUID(),
+			"name":      lastPrompt,
+			"begin_at":  time.Now().UnixMilli(),
+			"stage":     "start",
+			"model_key": modelKey,
 		},
 	}
 	if len(tools) > 0 {

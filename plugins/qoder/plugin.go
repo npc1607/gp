@@ -11,7 +11,38 @@ import (
 	"gp/internal/ai"
 )
 
+func inferQoderModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	if strings.Contains(m, "qoder") || strings.Contains(m, "qcorder") {
+		return true
+	}
+	if _, ok := qoderCatalog[m]; ok {
+		return true
+	}
+	if _, ok := qoderAliases[m]; ok {
+		return true
+	}
+	switch m {
+	case "auto", "ultimate", "fast", "efficient", "performance",
+		"smodel", "cmodel", "qmodel", "qmodel_latest", "qmodel_38max", "qfmodel", "q37fmodel",
+		"kmodel_latest", "kmodel", "gmodel", "gfmodel", "gm51model", "dmodel", "dfmodel", "mmodel":
+		return true
+	}
+	return false
+}
+
 func init() {
+	ai.RegisterThinkingProfileMatcher(func(providerID, modelName string) (ai.ThinkingProfile, bool) {
+		p := strings.ToLower(strings.TrimSpace(providerID))
+		if p == "qoder" || p == "qcorder" || inferQoderModel(modelName) {
+			return ThinkingProfileForModel(modelName), true
+		}
+		return ai.ThinkingProfile{}, false
+	})
+
 	ai.RegisterProviderPlugin(ai.ProviderPlugin{
 		ID:          "qoder",
 		Aliases:     []string{"qcorder"},
@@ -26,23 +57,17 @@ func init() {
 			"efficient",
 			"smodel",
 			"cmodel",
+			"qmodel_38max",
+			"qfmodel",
 			"qmodel_latest",
 			"kmodel_latest",
 			"gmodel",
+			"gfmodel",
 			"dmodel",
 			"dfmodel",
 			"mmodel",
 		},
-		InferModel: func(model string) bool {
-			m := strings.ToLower(strings.TrimSpace(model))
-			switch m {
-			case "auto", "ultimate", "fast", "efficient", "performance",
-				"smodel", "cmodel", "qmodel_latest", "qmodel_38max", "qfmodel",
-				"kmodel_latest", "kmodel", "gmodel", "gfmodel", "dmodel", "dfmodel", "mmodel":
-				return true
-			}
-			return strings.Contains(m, "qoder") || strings.Contains(m, "qcorder")
-		},
+		InferModel: inferQoderModel,
 		MatchCredential: func(apiKey, baseURL, model string) bool {
 			if strings.HasPrefix(strings.TrimSpace(apiKey), "pt-") {
 				return true
