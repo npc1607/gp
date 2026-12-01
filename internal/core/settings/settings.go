@@ -19,22 +19,87 @@ const (
 
 // Settings 包含了 gp harness 的完整运行时与调度配置
 type Settings struct {
-	Model          string   `json:"model,omitempty"`
-	BaseURL        string   `json:"base_url,omitempty"`
-	APIKey         string   `json:"api_key,omitempty"`
-	ThinkingLevel  string   `json:"thinking_level,omitempty"`
-	DefaultTools   []string `json:"default_tools,omitempty"`
-	MaxConcurrency int      `json:"max_concurrency,omitempty"`
-	TokensPerMin   int      `json:"tokens_per_min,omitempty"`
-	SystemPrompt   string   `json:"system_prompt,omitempty"`
-	SkillDirs                 []string `json:"skill_dirs,omitempty"`
-	DisabledSkills            []string `json:"disabled_skills,omitempty"`
-	UnregisteredSkills        []string `json:"unregistered_skills,omitempty"`
-	DisabledMCPs              []string `json:"disabled_mcps,omitempty"`
-	ExtensionMode             string   `json:"extension_mode,omitempty"` // "unified" (default) | "legacy"
-	ExtensionDirs             []string `json:"extension_dirs,omitempty"`
-	DisabledExtensions        []string `json:"disabled_extensions,omitempty"`
-	ExtensionAllowDestructive bool     `json:"extension_allow_destructive,omitempty"`
+	Model                     string            `json:"model,omitempty"`
+	BaseURL                   string            `json:"base_url,omitempty"`
+	APIKey                    string            `json:"api_key,omitempty"`
+	ThinkingLevel             string            `json:"thinking_level,omitempty"`
+	ThinkingLevels            map[string]string `json:"thinking_levels,omitempty"` // 按 provider/model 维度记忆独立思考档位
+	DefaultTools              []string          `json:"default_tools,omitempty"`
+	MaxConcurrency            int               `json:"max_concurrency,omitempty"`
+	TokensPerMin              int               `json:"tokens_per_min,omitempty"`
+	SystemPrompt              string            `json:"system_prompt,omitempty"`
+	SkillDirs                 []string          `json:"skill_dirs,omitempty"`
+	DisabledSkills            []string          `json:"disabled_skills,omitempty"`
+	UnregisteredSkills        []string          `json:"unregistered_skills,omitempty"`
+	DisabledMCPs              []string          `json:"disabled_mcps,omitempty"`
+	ExtensionMode             string            `json:"extension_mode,omitempty"` // "unified" (default) | "legacy"
+	ExtensionDirs             []string          `json:"extension_dirs,omitempty"`
+	DisabledExtensions        []string          `json:"disabled_extensions,omitempty"`
+	ExtensionAllowDestructive bool              `json:"extension_allow_destructive,omitempty"`
+}
+
+// ResolveThinkingLevel 按 provider/model -> model -> 全局 ThinkingLevel 顺序解析配置的目标思考档位
+func (s *Settings) ResolveThinkingLevel(provider, model string) string {
+	if s == nil {
+		return DefaultThinkingLevel
+	}
+	if len(s.ThinkingLevels) > 0 {
+		for _, k := range thinkingLevelLookupKeys(provider, model) {
+			if v := strings.TrimSpace(s.ThinkingLevels[k]); v != "" {
+				return v
+			}
+		}
+	}
+	if strings.TrimSpace(s.ThinkingLevel) != "" {
+		return strings.TrimSpace(s.ThinkingLevel)
+	}
+	return DefaultThinkingLevel
+}
+
+// SetThinkingLevel 保存指定 provider/model 的思考档位，并同步更新全局回退 ThinkingLevel
+func (s *Settings) SetThinkingLevel(provider, model, level string) {
+	if s == nil {
+		return
+	}
+	level = strings.TrimSpace(level)
+	s.ThinkingLevel = level
+	key := thinkingLevelKey(provider, model)
+	if key == "" {
+		return
+	}
+	if s.ThinkingLevels == nil {
+		s.ThinkingLevels = make(map[string]string)
+	}
+	s.ThinkingLevels[key] = level
+}
+
+func thinkingLevelKey(provider, model string) string {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return ""
+	}
+	if strings.Contains(m, "/") {
+		return strings.ToLower(m)
+	}
+	if p != "" {
+		return p + "/" + strings.ToLower(m)
+	}
+	return strings.ToLower(m)
+}
+
+func thinkingLevelLookupKeys(provider, model string) []string {
+	var keys []string
+	if k := thinkingLevelKey(provider, model); k != "" {
+		keys = append(keys, k)
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if _, after, ok := strings.Cut(m, "/"); ok && after != "" {
+		keys = append(keys, after)
+	} else if m != "" && len(keys) > 0 && keys[0] != m {
+		keys = append(keys, m)
+	}
+	return keys
 }
 
 // IsLegacyExtensionMode 返回是否显式回退到旧版全量注入 MCP 模式
@@ -44,22 +109,23 @@ func (s *Settings) IsLegacyExtensionMode() bool {
 
 // rawSettings 用于辅助 JSON 反序列化时区分 omitted 与 empty，防止未声明字段覆盖前序层叠值
 type rawSettings struct {
-	Model                     *string   `json:"model"`
-	BaseURL                   *string   `json:"base_url"`
-	APIKey                    *string   `json:"api_key"`
-	ThinkingLevel             *string   `json:"thinking_level"`
-	DefaultTools              *[]string `json:"default_tools"`
-	MaxConcurrency            *int      `json:"max_concurrency"`
-	TokensPerMin              *int      `json:"tokens_per_min"`
-	SystemPrompt              *string   `json:"system_prompt"`
-	SkillDirs                 *[]string `json:"skill_dirs"`
-	DisabledSkills            *[]string `json:"disabled_skills"`
-	UnregisteredSkills        *[]string `json:"unregistered_skills"`
-	DisabledMCPs              *[]string `json:"disabled_mcps"`
-	ExtensionMode             *string   `json:"extension_mode"`
-	ExtensionDirs             *[]string `json:"extension_dirs"`
-	DisabledExtensions        *[]string `json:"disabled_extensions"`
-	ExtensionAllowDestructive *bool     `json:"extension_allow_destructive"`
+	Model                     *string            `json:"model"`
+	BaseURL                   *string            `json:"base_url"`
+	APIKey                    *string            `json:"api_key"`
+	ThinkingLevel             *string            `json:"thinking_level"`
+	ThinkingLevels            *map[string]string `json:"thinking_levels"`
+	DefaultTools              *[]string          `json:"default_tools"`
+	MaxConcurrency            *int               `json:"max_concurrency"`
+	TokensPerMin              *int               `json:"tokens_per_min"`
+	SystemPrompt              *string            `json:"system_prompt"`
+	SkillDirs                 *[]string          `json:"skill_dirs"`
+	DisabledSkills            *[]string          `json:"disabled_skills"`
+	UnregisteredSkills        *[]string          `json:"unregistered_skills"`
+	DisabledMCPs              *[]string          `json:"disabled_mcps"`
+	ExtensionMode             *string            `json:"extension_mode"`
+	ExtensionDirs             *[]string          `json:"extension_dirs"`
+	DisabledExtensions        *[]string          `json:"disabled_extensions"`
+	ExtensionAllowDestructive *bool              `json:"extension_allow_destructive"`
 }
 
 // DefaultSettings 返回包含标准缺省值的配置对象
@@ -75,9 +141,15 @@ func DefaultSettings() Settings {
 	}
 }
 
-// Clone 深拷贝 Settings 结构体及其切片字段
+// Clone 深拷贝 Settings 结构体及其切片/映射字段
 func (s Settings) Clone() Settings {
 	cloned := s
+	if s.ThinkingLevels != nil {
+		cloned.ThinkingLevels = make(map[string]string, len(s.ThinkingLevels))
+		for k, v := range s.ThinkingLevels {
+			cloned.ThinkingLevels[k] = v
+		}
+	}
 	if s.DefaultTools != nil {
 		cloned.DefaultTools = make([]string, len(s.DefaultTools))
 		copy(cloned.DefaultTools, s.DefaultTools)
@@ -198,6 +270,23 @@ func (m *Manager) loadFromFile(path string, target *Settings) error {
 	}
 	if raw.ThinkingLevel != nil {
 		target.ThinkingLevel = *raw.ThinkingLevel
+	}
+	if raw.ThinkingLevels != nil {
+		if target.ThinkingLevels == nil {
+			target.ThinkingLevels = make(map[string]string, len(*raw.ThinkingLevels))
+		}
+		for k, v := range *raw.ThinkingLevels {
+			key := strings.TrimSpace(k)
+			val := strings.TrimSpace(v)
+			if key == "" {
+				continue
+			}
+			if val == "" {
+				delete(target.ThinkingLevels, key)
+			} else {
+				target.ThinkingLevels[key] = val
+			}
+		}
 	}
 	if raw.DefaultTools != nil {
 		tools := make([]string, len(*raw.DefaultTools))

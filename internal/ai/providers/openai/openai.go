@@ -95,13 +95,14 @@ func (p *Provider) StreamChat(ctx context.Context, req *ai.ChatRequest) (<-chan 
 }
 
 type openAIChatRequest struct {
-	Model         string            `json:"model"`
-	Messages      []openAIMessage   `json:"messages"`
-	Tools         []json.RawMessage `json:"tools,omitempty"`
-	Stream        bool              `json:"stream"`
-	StreamOptions *streamOptions    `json:"stream_options,omitempty"`
-	Temperature   *float32          `json:"temperature,omitempty"`
-	MaxTokens     *int              `json:"max_tokens,omitempty"`
+	Model           string            `json:"model"`
+	Messages        []openAIMessage   `json:"messages"`
+	Tools           []json.RawMessage `json:"tools,omitempty"`
+	Stream          bool              `json:"stream"`
+	StreamOptions   *streamOptions    `json:"stream_options,omitempty"`
+	Temperature     *float32          `json:"temperature,omitempty"`
+	MaxTokens       *int              `json:"max_tokens,omitempty"`
+	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 }
 
 type streamOptions struct {
@@ -166,14 +167,26 @@ func (p *Provider) buildRequestBody(req *ai.ChatRequest) ([]byte, error) {
 		}
 	}
 
+	reasoningEffort := ""
+	switch lvl := strings.ToLower(strings.TrimSpace(req.ThinkingLevel)); lvl {
+	case "", "off", "none", "disabled":
+	case "on":
+		reasoningEffort = "medium"
+	case "max", "xhigh":
+		reasoningEffort = "high"
+	default:
+		reasoningEffort = lvl
+	}
+
 	oReq := openAIChatRequest{
-		Model:         req.Model,
-		Messages:      messages,
-		Tools:         req.Tools,
-		Stream:        true,
-		StreamOptions: &streamOptions{IncludeUsage: true},
-		Temperature:   req.Temperature,
-		MaxTokens:     req.MaxTokens,
+		Model:           req.Model,
+		Messages:        messages,
+		Tools:           req.Tools,
+		Stream:          true,
+		StreamOptions:   &streamOptions{IncludeUsage: true},
+		Temperature:     req.Temperature,
+		MaxTokens:       req.MaxTokens,
+		ReasoningEffort: reasoningEffort,
 	}
 
 	return json.Marshal(oReq)

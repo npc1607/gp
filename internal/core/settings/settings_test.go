@@ -532,3 +532,39 @@ func TestManager_UpdateGlobal_DoesNotLeakProjectOrEnvSettings(t *testing.T) {
 		t.Fatalf("expected DisabledExtensions=[heavy-mcp], got %v", globalOnly.DisabledExtensions)
 	}
 }
+
+func TestSettings_PerModelThinkingLevelsCascadeAndPersist(t *testing.T) {
+	cleanEnv(t)
+	tmpHome := t.TempDir()
+	tmpCwd := t.TempDir()
+	mgr := NewManagerWithPaths(tmpCwd, tmpHome)
+
+	if err := mgr.UpdateGlobal(func(g *Settings) {
+		g.SetThinkingLevel("qoder", "qmodel_38max", "xhigh")
+		g.SetThinkingLevel("qoder", "dmodel", "high")
+	}); err != nil {
+		t.Fatalf("UpdateGlobal failed: %v", err)
+	}
+
+	// 项目级只覆盖 qoder/dmodel，不应丢失全局 qoder/qmodel_38max
+	if err := os.MkdirAll(filepath.Dir(mgr.ProjectPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mgr.ProjectPath(), []byte(`{"thinking_levels":{"qoder/dmodel":"max"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := mgr.Load()
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if got := loaded.ResolveThinkingLevel("qoder", "qmodel_38max"); got != "xhigh" {
+		t.Fatalf("expected qoder/qmodel_38max=xhigh from global, got %q", got)
+	}
+	if got := loaded.ResolveThinkingLevel("qoder", "dmodel"); got != "max" {
+		t.Fatalf("expected qoder/dmodel=max from project override, got %q", got)
+	}
+	if got := loaded.ResolveThinkingLevel("openai", "gpt-4o"); got != "high" {
+		t.Fatalf("expected fallback ThinkingLevel=high, got %q", got)
+	}
+}

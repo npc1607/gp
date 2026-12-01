@@ -146,6 +146,15 @@ func (r *Runner) Run(ctx context.Context, prompt string) error {
 
 	ag := agent.NewAgent("cli-print", "assistant", prov, modelName, reg)
 	ag.SetCwd(cwd)
+	if cfg != nil {
+		provName := ""
+		if prov != nil {
+			provName = prov.Name()
+		}
+		rawThink := cfg.ResolveThinkingLevel(provName, modelName)
+		effThink := ai.NormalizeThinkingLevel(ai.ResolveThinkingProfile(prov, provName, modelName), rawThink)
+		ag.SetThinkingLevel(effThink)
+	}
 
 	resLoader := resources.NewResourceLoader(cwd, homeDir)
 	if cfg != nil {
@@ -157,15 +166,18 @@ func (r *Runner) Run(ctx context.Context, prompt string) error {
 	if cfg != nil {
 		baseSysPrompt = cfg.SystemPrompt
 	}
-	var sysParts []string
 	if sysPrompt := strings.TrimSpace(resLoader.BuildSystemPrompt(baseSysPrompt)); sysPrompt != "" {
-		sysParts = append(sysParts, sysPrompt)
+		ag.SetSystemPrompt(sysPrompt)
 	}
-	if extDir := strings.TrimSpace(extReg.RenderDirectoryPrompt()); extDir != "" {
-		sysParts = append(sysParts, extDir)
-	}
-	if len(sysParts) > 0 {
-		ag.SetSystemPrompt(strings.Join(sysParts, "\n\n"))
+	if extReg != nil {
+		ag.RegisterPromptContributors(agent.NewFuncPromptContributor(
+			"extensions.directory",
+			20,
+			nil,
+			func(agent.PromptContext) string {
+				return extReg.RenderDirectoryPrompt()
+			},
+		))
 	}
 
 	store := r.opts.Storage

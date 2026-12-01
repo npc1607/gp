@@ -113,8 +113,7 @@ func ResolveThinkingProfile(prov Provider, providerID, modelName string) Thinkin
 			},
 		}
 	case strings.Contains(m, "claude"),
-		strings.Contains(m, "gemini"),
-		m == "cmodel", m == "smodel", m == "gmodel", m == "gfmodel":
+		strings.Contains(m, "gemini"):
 		return ThinkingProfile{
 			Default: "off",
 			Options: []ThinkingOption{
@@ -137,4 +136,78 @@ func ResolveThinkingProfile(prov Provider, providerID, modelName string) Thinkin
 	default:
 		return DefaultThinkingProfile()
 	}
+}
+
+var thinkingLevelRank = map[string]int{
+	"off":      0,
+	"none":     0,
+	"disabled": 0,
+	"minimal":  1,
+	"low":      2,
+	"medium":   3,
+	"on":       3,
+	"high":     4,
+	"xhigh":    5,
+	"max":      6,
+}
+
+// NormalizeThinkingLevel 将期望的思考档位映射到目标模型 ThinkingProfile 实际支持的规范档位。
+// 若模型不支持该精确档位（如对仅支持 low/high/max 的模型传入 medium），按强度最近邻回退。
+func NormalizeThinkingLevel(prof ThinkingProfile, level string) string {
+	if len(prof.Options) == 0 {
+		prof = DefaultThinkingProfile()
+	}
+	norm := strings.ToLower(strings.TrimSpace(level))
+	if norm == "" {
+		if prof.Default != "" {
+			return prof.Default
+		}
+		return prof.Options[0].ID
+	}
+	for _, opt := range prof.Options {
+		if strings.ToLower(opt.ID) == norm {
+			return opt.ID
+		}
+	}
+
+	// 关闭态统一匹配 off/none/disabled
+	wantRank, known := thinkingLevelRank[norm]
+	if known && wantRank == 0 {
+		for _, opt := range prof.Options {
+			if r, ok := thinkingLevelRank[strings.ToLower(opt.ID)]; ok && r == 0 {
+				return opt.ID
+			}
+		}
+		if prof.Default != "" {
+			return prof.Default
+		}
+		return prof.Options[0].ID
+	}
+
+	// 开启态在非零档位中按强度最近邻选择
+	if known {
+		bestID := ""
+		bestDiff := 1 << 30
+		for _, opt := range prof.Options {
+			r, ok := thinkingLevelRank[strings.ToLower(opt.ID)]
+			if !ok || r == 0 {
+				continue
+			}
+			diff := r - wantRank
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < bestDiff {
+				bestDiff = diff
+				bestID = opt.ID
+			}
+		}
+		if bestID != "" {
+			return bestID
+		}
+	}
+	if prof.Default != "" {
+		return prof.Default
+	}
+	return prof.Options[0].ID
 }
