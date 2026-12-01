@@ -31,21 +31,27 @@ func TestResolveContextWindow(t *testing.T) {
 		want  int64
 	}{
 		{"antigravity/gemini-4-argon", 1000000},
-		{"qoder/gmodel", 1000000},
-		{"qoder/qmodel_latest", 1000000},
-		{"qoder/kmodel_latest", 256000},
-		{"qoder/cmodel", 200000},
-		{"qoder/ultimate", 200000},
-		{"qoder/dmodel", 128000},
 		{"claude-4-sonnet", 200000},
+		{"kimi-k2", 256000},
 		{"deepseek-chat", 128000},
 		{"gpt-4.1", 1000000},
+		{"gpt-5", 200000},
 		{"unknown-model", 128000},
 	}
 	for _, tc := range cases {
 		if got := ResolveContextWindow(tc.model); got != tc.want {
 			t.Errorf("ResolveContextWindow(%q) = %d, want %d", tc.model, got, tc.want)
 		}
+	}
+}
+
+func TestEstimateTextTokens_SymbolAwareCodeDensity(t *testing.T) {
+	code := strings.Repeat("func findJobs(ctx context.Context, ids []int64) error { return db.Query(\"SELECT id FROM jobs WHERE id > ?\", ids[0]) }\n", 80)
+	prose := strings.Repeat("this is a simple natural language sentence without dense code punctuation or nested symbols\n", 80)
+	codeToks := EstimateTextTokens(code)
+	proseToks := EstimateTextTokens(prose)
+	if codeToks <= proseToks {
+		t.Fatalf("expected dense Go/SQL code (%d) to estimate higher than similar-length plain prose (%d)", codeToks, proseToks)
 	}
 }
 

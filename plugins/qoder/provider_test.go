@@ -334,3 +334,34 @@ func TestQoderProvider_ReasoningEffortAndModelMeta(t *testing.T) {
 		})
 	}
 }
+
+func TestQoderProvider_ResolveContextWindowAndDynamicPayload(t *testing.T) {
+	p := NewProvider("pt-mock-pat")
+	cases := []struct {
+		prov  ai.Provider
+		model string
+		want  int64
+	}{
+		{p, "gmodel", 180000},
+		{p, "dmodel", 1000000},
+		{p, "kmodel_latest", 180000},
+		{p, "gfmodel", 1000000},
+		{nil, "GLM-5.3", 180000},
+		{nil, "qoder/auto", 200000},
+	}
+	for _, tc := range cases {
+		if got := ai.ResolveContextWindow(tc.prov, "qoder", tc.model); got != tc.want {
+			t.Fatalf("ResolveContextWindow(%q) = %d, want %d", tc.model, got, tc.want)
+		}
+	}
+
+	raw := []byte(`{"data":[{"id":"qoder-next-test-model","display_name":"Next Test","limits":{"max_input_tokens":777000}}]}`)
+	infos, err := ai.ParseModelsPayload(raw)
+	if err != nil || len(infos) != 1 || infos[0].ContextWindow != 777000 {
+		t.Fatalf("ParseModelsPayload got (%+v, %v)", infos, err)
+	}
+	ai.SetDynamicContextWindow("qoder", infos[0].ID, infos[0].ContextWindow)
+	if got := ai.ResolveContextWindow(p, "qoder", "qoder-next-test-model"); got != 777000 {
+		t.Fatalf("dynamic ResolveContextWindow = %d, want 777000", got)
+	}
+}

@@ -16,9 +16,10 @@ import (
 )
 
 var (
-	_ ai.Provider        = (*Provider)(nil)
-	_ ai.ThinkingCapable = (*Provider)(nil)
-	_ ai.QuotaCapable    = (*Provider)(nil)
+	_ ai.Provider             = (*Provider)(nil)
+	_ ai.ThinkingCapable      = (*Provider)(nil)
+	_ ai.ContextWindowCapable = (*Provider)(nil)
+	_ ai.QuotaCapable         = (*Provider)(nil)
 )
 
 const chatPath = "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
@@ -74,6 +75,11 @@ func (p *Provider) Name() string {
 // ThinkingProfile 返回指定 Qoder 模型支持的思考深度档位配置
 func (p *Provider) ThinkingProfile(modelName string) ai.ThinkingProfile {
 	return ThinkingProfileForModel(modelName)
+}
+
+// ContextWindow 返回指定 Qoder 模型的真实上下文窗口上限
+func (p *Provider) ContextWindow(modelName string) int64 {
+	return ContextWindowForModel(modelName)
 }
 
 func (p *Provider) getAuth(ctx context.Context, forceRefresh bool) (*exchangedAuth, error) {

@@ -2,8 +2,8 @@ package qoder
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -43,6 +43,14 @@ func init() {
 		return ai.ThinkingProfile{}, false
 	})
 
+	ai.RegisterContextWindowMatcher(func(providerID, modelName string) (int64, bool) {
+		p := strings.ToLower(strings.TrimSpace(providerID))
+		if p == "qoder" || p == "qcorder" || inferQoderModel(modelName) {
+			return ContextWindowForModel(modelName), true
+		}
+		return 0, false
+	})
+
 	ai.RegisterProviderPlugin(ai.ProviderPlugin{
 		ID:          "qoder",
 		Aliases:     []string{"qcorder"},
@@ -77,11 +85,24 @@ func init() {
 		NewProvider: func(apiKey, baseURL string) ai.Provider {
 			return NewProvider(apiKey)
 		},
-		FetchModels: fetchQoderModels,
+		FetchModels:         fetchQoderModels,
+		FetchModelsDetailed: fetchQoderModelsDetailed,
 	})
 }
 
 func fetchQoderModels(apiKey, baseURL string) ([]string, error) {
+	detailed, err := fetchQoderModelsDetailed(apiKey, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(detailed))
+	for _, m := range detailed {
+		ids = append(ids, m.ID)
+	}
+	return ids, nil
+}
+
+func fetchQoderModelsDetailed(apiKey, baseURL string) ([]ai.ModelInfo, error) {
 	endpoints := []string{
 		"https://api.qoder.com/api/v1/forward/models",
 		"https://api.qoder.com/api/v1/cloud/models",
@@ -104,31 +125,24 @@ func fetchQoderModels(apiKey, baseURL string) ([]string, error) {
 			cancel()
 			continue
 		}
-		var body struct {
-			Data []struct {
-				ID        string `json:"id"`
-				IsEnabled *bool  `json:"is_enabled,omitempty"`
-			} `json:"data"`
-		}
-		decErr := json.NewDecoder(resp.Body).Decode(&body)
+		raw, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		cancel()
-		if resp.StatusCode != http.StatusOK || decErr != nil || len(body.Data) == 0 {
+		if resp.StatusCode != http.StatusOK || readErr != nil {
 			continue
 		}
-		var ids []string
-		for _, item := range body.Data {
-			if item.ID == "" {
-				continue
-			}
-			if item.IsEnabled != nil && !*item.IsEnabled {
-				continue
-			}
-			ids = append(ids, item.ID)
+		models, parseErr := ai.ParseModelsPayload(raw)
+		if parseErr != nil || len(models) == 0 {
+			continue
 		}
-		if len(ids) > 0 {
-			return ids, nil
+		for i := range models {
+			if models[i].ContextWindow <= 0 {
+				if meta, ok := LookupModelMeta(models[i].ID); ok && meta.MaxInputTokens > 0 {
+					models[i].ContextWindow = int64(meta.MaxInputTokens)
+				}
+			}
 		}
+		return models, nil
 	}
 	return nil, fmt.Errorf("qoder: no models returned")
 }

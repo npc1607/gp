@@ -136,7 +136,7 @@ func NewMainUIModel(header HeaderInfo, onSubmit func(prompt string)) *MainUIMode
 		fpsTicker:    33 * time.Millisecond,
 	}
 
-	m.footer.ContextWindow = compaction.ResolveContextWindow(header.ModelName)
+	m.footer.ContextWindow = ai.ResolveContextWindow(nil, header.ProviderName, header.ModelName)
 	bodyW, bodyH := m.computeBodySize(defaultWidth, defaultHeight)
 	mainBuf := NewAgentViewBuffer(PrimaryAgentID, "Orchestrator", bodyW, bodyH)
 	mainBuf.SetModelInfo(header.ModelName, header.ProviderName)
@@ -1374,9 +1374,9 @@ func (m *MainUIModel) applyModelSelection(entry auth.ModelEntry, persist bool) {
 		buf.SetModelInfo(m.header.ModelName, m.header.ProviderName)
 	}
 	if m.footer != nil {
-		cw := compaction.ResolveContextWindow(entry.FullName)
+		cw := entry.ContextWindow
 		if cw <= 0 {
-			cw = compaction.ResolveContextWindow(entry.ID)
+			cw = ai.ResolveContextWindow(nil, m.header.ProviderName, entry.ID)
 		}
 		m.footer.ContextWindow = cw
 	}
@@ -1495,7 +1495,7 @@ func (m *MainUIModel) applyResumeSession(sessionID string) {
 		buf.Transcript.FinishTurn("completed", m.config)
 	}
 	if m.footer != nil {
-		m.footer.ContextWindow = compaction.ResolveContextWindow(m.header.ModelName)
+		m.footer.ContextWindow = ai.ResolveContextWindow(nil, m.header.ProviderName, m.header.ModelName)
 		m.footer.ContextUsed = compaction.EstimateMessagesTokens(msgs)
 	}
 	buf.Transcript.AddNotice(fmt.Sprintf("✓ Resumed conversation %s (%d messages)", sessionID, len(msgs)))

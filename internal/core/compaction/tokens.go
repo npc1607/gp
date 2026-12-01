@@ -1,79 +1,41 @@
 package compaction
 
 import (
-	"strings"
 	"unicode/utf8"
 
 	"gp/internal/ai"
 )
 
-// DefaultContextWindow 未匹配到已知模型族时的默认上下文窗口大小 (128k)
-const DefaultContextWindow int64 = 128000
+// DefaultContextWindow 未匹配到已知模型或插件目录时的默认上下文窗口大小 (128k)
+const DefaultContextWindow int64 = ai.DefaultContextWindow
 
-// ResolveContextWindow 根据模型标识解析真实的上下文窗口上限（单位：token）。
-// 优先匹配常见主流模型家族，未命中时回退至 DefaultContextWindow。
+// ResolveContextWindow 根据模型标识解析真实的上下文窗口上限（委托 ai 插件与动态目录，不再硬编码厂商私有模型）。
 func ResolveContextWindow(modelName string) int64 {
-	m := strings.ToLower(strings.TrimSpace(modelName))
-	if m == "" || m == "auto" {
-		return DefaultContextWindow
-	}
-	// 去掉 provider 前缀（如 antigravity/gemini-4-argon -> gemini-4-argon）
-	if _, after, ok := strings.Cut(m, "/"); ok {
-		m = after
-	}
-
-	switch {
-	case strings.Contains(m, "gemini"),
-		strings.Contains(m, "gpt-4.1"),
-		strings.Contains(m, "q35"),
-		strings.Contains(m, "q3-coder"),
-		strings.Contains(m, "qwen3-coder"),
-		m == "gmodel", m == "gfmodel",
-		strings.HasPrefix(m, "qmodel"), m == "qfmodel":
-		return 1000000
-	case strings.Contains(m, "kimi"),
-		strings.Contains(m, "moonshot"),
-		strings.HasPrefix(m, "kmodel"):
-		return 256000
-	case strings.Contains(m, "claude"),
-		strings.Contains(m, "minimax"),
-		strings.Contains(m, "glm-4.7"),
-		strings.Contains(m, "glm-5"),
-		strings.Contains(m, "ultimate"),
-		strings.Contains(m, "efficient"),
-		strings.Contains(m, "lite"),
-		strings.Contains(m, "gpt-5"),
-		strings.HasPrefix(m, "o1"),
-		strings.HasPrefix(m, "o3"),
-		strings.HasPrefix(m, "o4"),
-		m == "cmodel", m == "smodel", m == "mmodel":
-		return 200000
-	case strings.Contains(m, "gpt-4o"),
-		strings.Contains(m, "deepseek"),
-		strings.Contains(m, "qwen"),
-		strings.Contains(m, "glm"),
-		m == "dmodel", m == "dfmodel", m == "fast":
-		return 128000
-	default:
-		return DefaultContextWindow
-	}
+	return ai.ResolveContextWindow(nil, "", modelName)
 }
 
-// EstimateTextTokens 使用中英文混合启发式估算文本 Token 数。
-// ASCII 字符约 3.8 字符/token，非 ASCII（如中文）约 1.5 字符/token。
+// EstimateTextTokens 使用代码/符号感知的中英文混合启发式估算文本 Token 数。
+// 英文单词约 4 字符/token，空白约 6 字符/token，ASCII 标点/代码符号约 1.33 字符/token (3/4)，非 ASCII（如中文）约 1.5 字符/token。
 func EstimateTextTokens(s string) int64 {
 	if s == "" {
 		return 0
 	}
-	var asciiCount, nonASCIICount int64
+	var asciiWord, asciiSpace, asciiSym, nonASCIICount int64
 	for _, r := range s {
-		if r < utf8.RuneSelf {
-			asciiCount++
-		} else {
+		if r >= utf8.RuneSelf {
 			nonASCIICount++
+			continue
+		}
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_':
+			asciiWord++
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			asciiSpace++
+		default:
+			asciiSym++
 		}
 	}
-	tokens := (asciiCount+3)/4 + (nonASCIICount*2+2)/3
+	tokens := (asciiWord+3)/4 + (asciiSpace+5)/6 + (asciiSym*3+3)/4 + (nonASCIICount*2+2)/3
 	if tokens < 1 {
 		return 1
 	}

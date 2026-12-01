@@ -93,6 +93,7 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 
 	inferredProv := authStore.ResolveProviderForModel(modelName)
 	if inferredProv != "" {
+		_ = authStore.LoadProviderModelInfos(inferredProv)
 		explicitKey := r.opts.APIKey != "" || (cfg != nil && cfg.APIKey != "")
 		if apiKey == "" || !explicitKey {
 			if k, u, _, ok := authStore.ResolveCredential(inferredProv); ok {
@@ -857,6 +858,9 @@ func (r *Runner) Run(ctx context.Context, initialPrompt string) error {
 		}
 		if newURL == "" {
 			newURL = baseURL
+		}
+		if entry.ContextWindow > 0 {
+			ai.SetDynamicContextWindow(targetProv, entry.ID, entry.ContextWindow)
 		}
 		ag.SetModelName(entry.ID)
 		activeModel = entry.ID

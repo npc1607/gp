@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"gp/internal/ai"
 	_ "gp/internal/ai/providers/openai"
 	_ "gp/plugins/qoder"
 )
@@ -87,5 +88,31 @@ func TestStore_ResolveProviderForModel_DynamicCachedModel(t *testing.T) {
 	}
 	if got := store.ResolveProviderForModel("qoder/custom-dynamic-model"); got != "qoder" {
 		t.Fatalf("ResolveProviderForModel(prefixed model) = %q, want %q", got, "qoder")
+	}
+}
+
+func TestAuthStore_ModelContextWindowPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), ".gp", "auth.db")
+	store := NewStoreWithPath(dbPath)
+
+	if err := store.Set("qoder", Credential{Type: "api_key", Key: "pt-cw-test"}); err != nil {
+		t.Fatalf("Set(qoder) failed: %v", err)
+	}
+	if err := store.SaveProviderModelInfos("qoder", []ai.ModelInfo{
+		{ID: "future-live-model", DisplayName: "Future Live", ContextWindow: 524288},
+	}); err != nil {
+		t.Fatalf("SaveProviderModelInfos failed: %v", err)
+	}
+	_ = store.Close()
+
+	reloaded := NewStoreWithPath(dbPath)
+	defer func() { _ = reloaded.Close() }()
+
+	infos := reloaded.LoadProviderModelInfos("qoder")
+	if len(infos) != 1 || infos[0].ID != "future-live-model" || infos[0].ContextWindow != 524288 {
+		t.Fatalf("LoadProviderModelInfos got %+v", infos)
+	}
+	if got := ai.ResolveContextWindow(nil, "qoder", "future-live-model"); got != 524288 {
+		t.Fatalf("ai.ResolveContextWindow after reload = %d, want 524288", got)
 	}
 }

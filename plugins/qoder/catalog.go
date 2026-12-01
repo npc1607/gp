@@ -175,6 +175,15 @@ func LookupModelMeta(model string) (ModelMeta, bool) {
 	}, false
 }
 
+// ContextWindowForModel 从 Qoder 模型目录返回指定模型的上下文窗口上限
+func ContextWindowForModel(model string) int64 {
+	meta, _ := LookupModelMeta(model)
+	if meta.MaxInputTokens > 0 {
+		return int64(meta.MaxInputTokens)
+	}
+	return 200000
+}
+
 // ThinkingProfileForModel 返回指定 Qoder 模型真实支持的思考档位列表（供 UI 与归一化使用）
 func ThinkingProfileForModel(model string) ai.ThinkingProfile {
 	meta, known := LookupModelMeta(model)

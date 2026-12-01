@@ -24,6 +24,8 @@ type ProviderPlugin struct {
 	NewProvider func(apiKey, baseURL string) Provider
 	// FetchModels 可选：向插件自定义的线上目录端点拉取模型列表
 	FetchModels func(apiKey, baseURL string) ([]string, error)
+	// FetchModelsDetailed 可选：拉取带上下文窗口等元数据的线上模型列表
+	FetchModelsDetailed func(apiKey, baseURL string) ([]ModelInfo, error)
 }
 
 var (

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -84,6 +85,7 @@ type ModelEntry struct {
 	ID            string
 	FullName      string // "<provider>/<id>"
 	BaseURL       string
+	ContextWindow int64
 	Authenticated bool
 	AuthSource    string // "sqlite" | "env" | "settings" | ""
 }
@@ -163,16 +165,21 @@ func (s *Store) ensureDB() (*sql.DB, error) {
 		updated_at    TEXT NOT NULL
 	);
 	CREATE TABLE IF NOT EXISTS auth_models (
-		provider_id  TEXT NOT NULL,
-		model_id     TEXT NOT NULL,
-		display_name TEXT NOT NULL DEFAULT '',
-		updated_at   TEXT NOT NULL,
+		provider_id    TEXT NOT NULL,
+		model_id       TEXT NOT NULL,
+		display_name   TEXT NOT NULL DEFAULT '',
+		context_window INTEGER NOT NULL DEFAULT 0,
+		updated_at     TEXT NOT NULL,
 		PRIMARY KEY (provider_id, model_id)
 	);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init auth schema: %w", err)
+	}
+	if err := ensureAuthModelsColumns(db); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	_ = os.Chmod(s.dbPath, 0o600)
 	s.db = db
@@ -182,7 +189,51 @@ func (s *Store) ensureDB() (*sql.DB, error) {
 	_, _ = db.Exec(`DELETE FROM auth_credentials WHERE provider_id = 'qcorder'`)
 	_, _ = db.Exec(`UPDATE OR IGNORE auth_models SET provider_id = 'qoder' WHERE provider_id = 'qcorder'`)
 	_, _ = db.Exec(`DELETE FROM auth_models WHERE provider_id = 'qcorder'`)
+	seedDynamicContextWindowsLocked(db)
 	return db, nil
+}
+
+func ensureAuthModelsColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(auth_models)`)
+	if err != nil {
+		return fmt.Errorf("inspect auth_models columns: %w", err)
+	}
+	hasCW := false
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notnull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "context_window" {
+			hasCW = true
+		}
+	}
+	_ = rows.Close()
+	if !hasCW {
+		if _, err := db.Exec(`ALTER TABLE auth_models ADD COLUMN context_window INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate auth_models context_window: %w", err)
+		}
+	}
+	return nil
+}
+
+func seedDynamicContextWindowsLocked(db *sql.DB) {
+	rows, err := db.Query(`SELECT provider_id, model_id, context_window FROM auth_models WHERE context_window > 0`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pid, mid string
+		var cw int64
+		if rows.Scan(&pid, &mid, &cw) == nil && cw > 0 {
+			ai.SetDynamicContextWindow(pid, mid, cw)
+		}
+	}
 }
 
 func (s *Store) migrateLegacyJSONLocked(db *sql.DB) {
@@ -328,10 +379,22 @@ func (s *Store) Get(providerID string) (Credential, bool) {
 	return c, true
 }
 
-// SaveProviderModels 将拉取到的模型列表持久化到 SQLite auth_models 表
+// SaveProviderModels 将拉取到的模型 ID 列表持久化到 SQLite auth_models 表
 func (s *Store) SaveProviderModels(providerID string, modelIDs []string) error {
+	infos := make([]ai.ModelInfo, 0, len(modelIDs))
+	for _, id := range modelIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			infos = append(infos, ai.ModelInfo{ID: id, DisplayName: id})
+		}
+	}
+	return s.SaveProviderModelInfos(providerID, infos)
+}
+
+// SaveProviderModelInfos 将带上下文窗口等元信息的模型目录持久化到 SQLite auth_models 表并同步动态缓存
+func (s *Store) SaveProviderModelInfos(providerID string, models []ai.ModelInfo) error {
 	norm := NormalizeProviderID(providerID)
-	if norm == "" || len(modelIDs) == 0 {
+	if norm == "" || len(models) == 0 {
 		return nil
 	}
 	db, err := s.ensureDB()
@@ -348,39 +411,62 @@ func (s *Store) SaveProviderModels(providerID string, modelIDs []string) error {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	for _, id := range modelIDs {
-		id = strings.TrimSpace(id)
+	for _, m := range models {
+		id := strings.TrimSpace(m.ID)
 		if id == "" {
 			continue
 		}
+		disp := strings.TrimSpace(m.DisplayName)
+		if disp == "" {
+			disp = id
+		}
 		if _, err := tx.Exec(
-			`INSERT OR IGNORE INTO auth_models(provider_id, model_id, display_name, updated_at) VALUES (?, ?, ?, ?)`,
-			norm, id, id, now,
+			`INSERT OR IGNORE INTO auth_models(provider_id, model_id, display_name, context_window, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			norm, id, disp, m.ContextWindow, now,
 		); err != nil {
 			return err
+		}
+		if m.ContextWindow > 0 {
+			ai.SetDynamicContextWindow(norm, id, m.ContextWindow)
 		}
 	}
 	return tx.Commit()
 }
 
-// LoadProviderModels 从 SQLite auth_models 表瞬时读取缓存的模型列表
-func (s *Store) LoadProviderModels(providerID string) []string {
+// LoadProviderModelInfos 从 SQLite auth_models 表瞬时读取缓存的模型列表及其上下文窗口元信息
+func (s *Store) LoadProviderModelInfos(providerID string) []ai.ModelInfo {
 	norm := NormalizeProviderID(providerID)
 	db, err := s.ensureDB()
 	if err != nil {
 		return nil
 	}
-	rows, err := db.Query(`SELECT model_id FROM auth_models WHERE provider_id = ? ORDER BY rowid ASC`, norm)
+	rows, err := db.Query(`SELECT model_id, display_name, context_window FROM auth_models WHERE provider_id = ? ORDER BY rowid ASC`, norm)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
-	var out []string
+	var out []ai.ModelInfo
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err == nil && id != "" {
-			out = append(out, id)
+		var item ai.ModelInfo
+		if err := rows.Scan(&item.ID, &item.DisplayName, &item.ContextWindow); err == nil && item.ID != "" {
+			if item.ContextWindow > 0 {
+				ai.SetDynamicContextWindow(norm, item.ID, item.ContextWindow)
+			}
+			out = append(out, item)
 		}
+	}
+	return out
+}
+
+// LoadProviderModels 从 SQLite auth_models 表瞬时读取缓存的模型列表
+func (s *Store) LoadProviderModels(providerID string) []string {
+	infos := s.LoadProviderModelInfos(providerID)
+	if len(infos) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(infos))
+	for _, info := range infos {
+		out = append(out, info.ID)
 	}
 	return out
 }
@@ -490,32 +576,37 @@ func (s *Store) ListModels(currentModel, activeBaseURL, activeAPIKey string) []M
 		}
 
 		// 优先使用 SQLite 缓存的线上模型列表，并与内置兜底合并去重
-		var merged []string
+		var merged []ai.ModelInfo
 		modelSeen := make(map[string]bool)
 		if s != nil {
-			for _, id := range s.LoadProviderModels(spec.ID) {
-				if !modelSeen[id] {
-					modelSeen[id] = true
-					merged = append(merged, id)
+			for _, info := range s.LoadProviderModelInfos(spec.ID) {
+				if !modelSeen[info.ID] {
+					modelSeen[info.ID] = true
+					merged = append(merged, info)
 				}
 			}
 		}
 		for _, id := range spec.Models {
 			if !modelSeen[id] {
 				modelSeen[id] = true
-				merged = append(merged, id)
+				merged = append(merged, ai.ModelInfo{ID: id, DisplayName: id})
 			}
 		}
 
-		for _, mID := range merged {
-			full := spec.ID + "/" + mID
+		for _, info := range merged {
+			full := spec.ID + "/" + info.ID
 			seen[full] = true
-			seen[mID] = true
+			seen[info.ID] = true
+			cw := info.ContextWindow
+			if cw <= 0 {
+				cw = ai.ResolveContextWindow(nil, spec.ID, info.ID)
+			}
 			entries = append(entries, ModelEntry{
 				Provider:      spec.ID,
-				ID:            mID,
+				ID:            info.ID,
 				FullName:      full,
 				BaseURL:       baseURL,
+				ContextWindow: cw,
 				Authenticated: ok,
 				AuthSource:    src,
 			})
@@ -536,6 +627,7 @@ func (s *Store) ListModels(currentModel, activeBaseURL, activeAPIKey string) []M
 			ID:            cm,
 			FullName:      cm,
 			BaseURL:       activeBaseURL,
+			ContextWindow: ai.ResolveContextWindow(nil, prov, cm),
 			Authenticated: activeAPIKey != "",
 			AuthSource:    src,
 		}}, entries...)
@@ -557,13 +649,24 @@ func (s *Store) RefreshProviderModels(providerID string) (int, error) {
 		return 0, fmt.Errorf("provider %s not authenticated", providerID)
 	}
 	norm := NormalizeProviderID(providerID)
-	if plugin, hasPlugin := ai.GetProviderPlugin(norm); hasPlugin && plugin.FetchModels != nil {
-		ids, err := plugin.FetchModels(key, baseURL)
-		if err == nil && len(ids) > 0 {
-			if err := s.SaveProviderModels(norm, ids); err != nil {
-				return 0, err
+	if plugin, hasPlugin := ai.GetProviderPlugin(norm); hasPlugin {
+		if plugin.FetchModelsDetailed != nil {
+			infos, err := plugin.FetchModelsDetailed(key, baseURL)
+			if err == nil && len(infos) > 0 {
+				if err := s.SaveProviderModelInfos(norm, infos); err != nil {
+					return 0, err
+				}
+				return len(infos), nil
 			}
-			return len(ids), nil
+		}
+		if plugin.FetchModels != nil {
+			ids, err := plugin.FetchModels(key, baseURL)
+			if err == nil && len(ids) > 0 {
+				if err := s.SaveProviderModels(norm, ids); err != nil {
+					return 0, err
+				}
+				return len(ids), nil
+			}
 		}
 	}
 
@@ -580,28 +683,17 @@ func (s *Store) RefreshProviderModels(providerID string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	var body struct {
-		Data []struct {
-			ID        string `json:"id"`
-			IsEnabled *bool  `json:"is_enabled,omitempty"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != http.StatusOK || len(body.Data) == 0 {
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("no models returned from %s", ep)
 	}
-	var ids []string
-	for _, item := range body.Data {
-		if item.ID == "" || (item.IsEnabled != nil && !*item.IsEnabled) {
-			continue
-		}
-		ids = append(ids, item.ID)
-	}
-	if len(ids) == 0 {
+	infos, decErr := ai.ParseModelsPayload(raw)
+	if decErr != nil || len(infos) == 0 {
 		return 0, fmt.Errorf("no enabled models returned from %s", ep)
 	}
-	if err := s.SaveProviderModels(norm, ids); err != nil {
+	if err := s.SaveProviderModelInfos(norm, infos); err != nil {
 		return 0, err
 	}
-	return len(ids), nil
+	return len(infos), nil
 }
