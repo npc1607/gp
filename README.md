@@ -6,16 +6,18 @@
 
 ## 核心特性
 
-### 1. 长程上下文工程与无损记忆体系（E4-A + 混合检索）
+### 1. 长程上下文工程与无损记忆体系（E4-Apex + 混合检索）
 面向长对话工具调用循环与高前缀缓存（Prompt Cache）命中率设计，兼顾零第三方依赖与断点安全：
 
-- **Epoch 冻结观测掩码（Observation Masking）**
-  - 按逻辑工具调用轮次推进冻结边界（默认步长 `16` 个工具调用轮次、保留最近 `5` 个工具调用轮次原文），仅对超出冻结边界的历史大段工具输出原地折叠为轻量占位符，确保同一 Epoch 内消息前缀字节级稳定，支撑上游 94%–99.5% KV Cache 命中率。
+- **E4-Apex 单调单断点 Epoch 观测掩码与重尾折叠**
+  - **单调单断点与 2-竞争门控**：维护单调递增的 `EpochCommitTurn`（与跨压缩 `priorToolTurnOffset` 保持对齐，默认保留最近 `5` 个工具调用轮次原文），以“2-竞争 Ski-Rental 累计租金 + 死区二次 Lyapunov 空间压力 $P(\rho)$ + 硬负收益防线”替代固定 `16` 步长切换，消除二次前缀击穿，同一 Epoch 内消息前缀字节级 Append-only。
+  - **重尾输出消费后即时折叠**：对超出 `DefaultHeavyTokens=2400` 的大型工具输出保留 `1` 步消费窗口原文可见，消费结束后立即折叠为结构化摘要（`~420` tokens，含头信息、关键锚点与 `restore_observation` 还原句柄）。
+  - **符号感知估算与闭环水位校准**：`EstimateTextTokens` 对 ASCII 标点/代码符号按更高密度加权，并结合上游真实 `input_tokens` 进行边际 EMA 闭环校准（`RecordObservedInputTokens` / `CalibrateContextTokens`），使压力计算与自动压缩触发贴合真实上下文占用。
 - **L1 结构化约束账本（`ContextLedger`）**
   - 在 `Compact()` 阶段由模型增量抽取 `add` / `supersede` / `resolve` 约束事件并附带原始 `provenance` 指针；同一 Epoch 内冻结账本渲染顺序（`CanonicalRender`），避免频繁变更打穿缓存前缀。
 - **零依赖混合检索引擎（`internal/core/retrieval`）**
-  - 集成 `CodeTokenize`（驼峰 / `snake_case` / 路径 / 中文分词）、`BM25` 稀疏倒排、`HashNGramEmbedder(128)` 本地向量、`HeuristicExtractor` + `EntityGraph` 异构实体图、`PersonalizedPageRank`（含 Hub 度惩罚）、`ACTRTracker` 间隔强化、`ZlibDensityPenalty` 重复日志压制与 `SelectBudgetedMMR` 预算去重选择。
-  - **路径 A（Epoch 冻结 `<working_set>` 主动注入）**：对已被 `Compact()` 截断或被 Epoch 掩码的工具历史进行跨跳召回，按 `(epochID, compactionAnchorID)` 冻结并持久化快照（`SchemaVersion=2`），自动剥离飞书网关注入的 `[角色人设]...[飞书上下文: ...]` 外壳；未发生压缩且无折叠的短会话保持零额外注入与零构建开销。
+  - 集成 `CodeTokenize`（驼峰 / `lowerCamelCase` 代码符号 / `snake_case` / 路径 / 中文分词）、`BM25` 稀疏倒排、`HashNGramEmbedder(128)` 本地向量、`HeuristicExtractor` + `EntityGraph` 异构实体图、`PersonalizedPageRank`（含 Hub 度惩罚）、`ACTRTracker` 间隔强化、`ZlibDensityPenalty` 重复日志压制与 `SelectBudgetedMMR` 预算去重选择。
+  - **路径 A（Epoch 冻结 `<working_set>` 主动注入与显著片段提取）**：对已被 `Compact()` 截断或被 Epoch 掩码的工具历史进行跨跳召回，按 `(epochID, compactionAnchorID)` 冻结并持久化快照（`SchemaVersion=2`），自动剥离飞书网关注入的外壳；活跃查询遇到超大工作集候选时仅对展示正文提取 `~420` tokens 查询显著片段（保留原稠密向量供 MMR 去重）；短会话保持零额外注入与零构建开销。
   - **路径 B（只读回查工具组）**：`NewAgent` 自动挂载 `search_context`（全分支混合图检索定位 `entry_id` 预览）、`recall_entries`（按 `entry_id` 精确取回无损原文）与 `restore_observation`（按 `call_id` 分页恢复被折叠工具输出）。
 - **可观测性与 SQLite 兼容迁移**
   - 每轮记录 `context_metrics`（含 `strategy_mode`、`epoch_id`、`ledger_hash`、`working_set_tokens`、`retrieval_build_ms`、`graph_matched_entities`、`cache_read_tokens`、`recall_calls` / `restore_calls` / `search_calls` 等），支持旧版 `gp.db` 启动时幂等 `ALTER TABLE` 升级。
@@ -43,7 +45,7 @@
 ### 4. 协程级子 Agent 与多生态扩展
 - **轻量并发派发与拓扑可视化**：主 Agent（`root`）通过 `subagent` 工具以 Goroutine 并发派生只读侦察或执行角色子 Agent，支持 `Tab` / `Shift+Tab` 切换视角及 `Ctrl+G` 开关 **DAG 任务拓扑侧栏**；内置 `Governor` 限流与共享 `Blackboard`。
 - **Durable 持久韧性**：SQLite WAL + `SessionTree`（支持工具参数清洗与断链自愈）+ Task Checkpoint 原子落盘，中断后可执行 `gp resume` 断点续跑。
-- **多 Provider 与插件拓展**：内置 OpenAI / DeepSeek、Anthropic 原生（`/v1/messages` + `cache_control` 断点 + Thinking Signature 回放）以及 `plugins/qoder`（自动鉴权轮换与缓存字段映射）、`plugins/askuser`、stdio MCP Server、Skills 渐进披露（超预算自动收起子文档按需读取）与纯 Go 嵌入式 JavaScript（Goja）扩展工具。
+- **多 Provider 与插件拓展**：内置 OpenAI / DeepSeek、Anthropic 原生（`/v1/messages` + `cache_control` 断点 + Thinking Signature 回放）以及 `plugins/qoder`（自动鉴权轮换与缓存字段映射）；支持插件化思考深度归一化及结合线上 `/models`、`auth_models` 与 Provider Catalog 的动态 `ContextWindow` 解析；内置 `plugins/askuser`、stdio MCP Server、Skills 渐进披露与纯 Go 嵌入式 JavaScript（Goja）扩展工具。
 
 ---
 
@@ -80,16 +82,17 @@
 .
 ├── cmd/gp/                       # CLI 主入口、模式路由与日志初始化
 ├── internal/
-│   ├── agent/                    # ReAct 循环、Epoch 掩码、WorkingSet 注入、回查工具与指标采集
+│   ├── agent/                    # ReAct 循环、E4-Apex Epoch/重尾折叠、闭环校准、WorkingSet 注入与指标采集
 │   ├── agp/                      # Agent Gateway Protocol (AGP) JSONL 帧与策略协议定义
-│   ├── ai/providers/
-│   │   ├── anthropic/            # 原生 Anthropic /v1/messages 适配器 (含 cache_control 与 Thinking)
-│   │   └── openai/               # OpenAI / DeepSeek 兼容流式适配器 (含 cached_tokens 映射)
+│   ├── ai/                       # Provider 注册表、动态 ContextWindow 与 ThinkingProfile 解析
+│   │   └── providers/
+│   │       ├── anthropic/        # 原生 Anthropic /v1/messages 适配器 (含 cache_control 与 Thinking)
+│   │       └── openai/           # OpenAI / DeepSeek 兼容流式适配器 (含 cached_tokens 映射)
 │   ├── core/
-│   │   ├── auth/                 # 本地凭证与多域鉴权管理
-│   │   ├── compaction/           # ContextLedger 状态机、两级摘要压缩与 Token 估算
+│   │   ├── auth/                 # 本地凭证、多域鉴权与 auth_models 上下文窗口目录缓存
+│   │   ├── compaction/           # ContextLedger 状态机、两级摘要压缩与符号感知 Token 估算
 │   │   ├── resources/            # Skills / AGENTS.md 发现与渐进披露 (Progressive Disclosure)
-│   │   ├── retrieval/            # 纯标准库混合检索引擎 (BM25 + Dense + PPR + ACT-R + MMR)
+│   │   ├── retrieval/            # 纯标准库混合检索引擎 (BM25 + Dense + PPR + ACT-R + MMR + 显著片段)
 │   │   ├── session/              # SessionTree 无损分支树与压缩锚点偏移计算
 │   │   ├── settings/             # 层叠配置 (~/.gp/settings.json & <cwd>/.gp/settings.json)
 │   │   ├── storage/sqlite/       # 内存与 SQLite WAL 存储引擎及 context_metrics 迁移
