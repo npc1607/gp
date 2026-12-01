@@ -11,6 +11,23 @@ import (
 	"gp/internal/tools"
 )
 
+func buildTestModelMessages(a *AgentInstance) []ai.Message {
+	messages := a.sessionTree.GetLinearContext()
+	if sp := a.GetSystemPrompt(); sp != "" {
+		hasSys := false
+		for _, m := range messages {
+			if m.Role == ai.RoleSystem {
+				hasSys = true
+				break
+			}
+		}
+		if !hasSys {
+			messages = append([]ai.Message{ai.NewSystemMessage(sp)}, messages...)
+		}
+	}
+	return messages
+}
+
 func TestObservationMaskingWindowAndSessionIntegrity(t *testing.T) {
 	reg := tools.NewRegistry()
 	a := NewAgent("obs-test", "worker", nil, "gpt-4o", reg)
@@ -59,7 +76,7 @@ func TestObservationMaskingWindowAndSessionIntegrity(t *testing.T) {
 		})
 	}
 
-	raw := a.buildModelMessages()
+	raw := buildTestModelMessages(a)
 	masked := applyObservationMasking(raw, 5)
 
 	findTool := func(msgs []ai.Message, callID string) string {

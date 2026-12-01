@@ -5,10 +5,10 @@ import "gp/internal/agp"
 // 协议帧与常量统一由 internal/agp 定义，这里保留别名，既有调用方（cmd/gp、
 // 服务端实现与测试）无需改动即可继续使用 rpc.Request / rpc.Event 等符号。
 type (
-	Request         = agp.Request
-	RunOptions      = agp.RunOptions
-	ExecutionPolicy = agp.ExecutionPolicy
-	CapabilityRule  = agp.CapabilityRule
+	Request                  = agp.Request
+	RunOptions               = agp.RunOptions
+	ExecutionPolicy          = agp.ExecutionPolicy
+	CapabilityRule           = agp.CapabilityRule
 	SessionSummary           = agp.SessionSummary
 	ContextConstraintSummary = agp.ContextConstraintSummary
 	ContextTurnMetric        = agp.ContextTurnMetric

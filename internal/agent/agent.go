@@ -32,16 +32,16 @@ const (
 
 // AgentEvent 结构化 Agent 运行事件，供 TUI / 日志等消费
 type AgentEvent struct {
-	Type          EventType
-	AgentID       string
-	Turn          int
-	CallID        string
-	ToolName      string
-	Args          json.RawMessage
-	Result        string
-	IsError       bool
-	Stalled       bool
-	Duration      time.Duration
+	Type            EventType
+	AgentID         string
+	Turn            int
+	CallID          string
+	ToolName        string
+	Args            json.RawMessage
+	Result          string
+	IsError         bool
+	Stalled         bool
+	Duration        time.Duration
 	Usage           *ai.TokenUsage
 	ContextMetric   *storage.ContextMetric
 	ContextTotals   *storage.ContextMetricTotals
@@ -66,21 +66,21 @@ const (
 
 // AgentInstance 单个 Agent 实例 (对齐 Pi 的 AgentSession)
 type AgentInstance struct {
-	id            string
-	roleName      string
-	isSubagent    bool
-	status        atomic.Pointer[Status]
-	sessionTree   *session.SessionTree
-	toolReg       *tools.Registry
-	provider      ai.Provider
-	modelName     string
-	mu            sync.RWMutex
-	cwd           string
-	maxTurns      int
-	streamHandler func(chunk ai.StreamChunk)
-	eventHandler  func(ev AgentEvent)
-	store         storage.Storage
-	taskTree             *task.OwnershipTree
+	id                     string
+	roleName               string
+	isSubagent             bool
+	status                 atomic.Pointer[Status]
+	sessionTree            *session.SessionTree
+	toolReg                *tools.Registry
+	provider               ai.Provider
+	modelName              string
+	mu                     sync.RWMutex
+	cwd                    string
+	maxTurns               int
+	streamHandler          func(chunk ai.StreamChunk)
+	eventHandler           func(ev AgentEvent)
+	store                  storage.Storage
+	taskTree               *task.OwnershipTree
 	systemPrompt           string
 	thinkingLevel          string
 	contextWindow          int64
@@ -108,6 +108,9 @@ type AgentInstance struct {
 
 	retrievalMu  sync.Mutex
 	retrievalIdx *retrieval.Index
+
+	promptAssembler *PromptAssembler
+	isInteractive   bool
 }
 
 func NewAgent(id, roleName string, provider ai.Provider, modelName string, reg *tools.Registry) *AgentInstance {
@@ -131,6 +134,7 @@ func NewAgent(id, roleName string, provider ai.Provider, modelName string, reg *
 		workingSetMaxTokens:    defaultWorkingSetMaxTokens,
 		workingSetFloorRatio:   defaultWorkingSetFloorRatio,
 		lastWSEpoch:            -1,
+		promptAssembler:        NewPromptAssembler(),
 	}
 	if reg != nil && len(reg.List()) > 0 {
 		for _, rt := range []tools.Tool{
@@ -334,6 +338,24 @@ func (a *AgentInstance) GetSystemPrompt() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.systemPrompt
+}
+
+// RegisterPromptContributors 注册运行时能力说明贡献单元（统一注入系统前缀）
+func (a *AgentInstance) RegisterPromptContributors(cs ...PromptContributor) {
+	a.mu.Lock()
+	if a.promptAssembler == nil {
+		a.promptAssembler = NewPromptAssembler()
+	}
+	pa := a.promptAssembler
+	a.mu.Unlock()
+	pa.Register(cs...)
+}
+
+// SetInteractiveMode 标记是否运行在支持富文本渲染的交互式 TUI 环境
+func (a *AgentInstance) SetInteractiveMode(interactive bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.isInteractive = interactive
 }
 
 func (a *AgentInstance) SetSessionTree(st *session.SessionTree) {

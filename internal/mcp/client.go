@@ -20,16 +20,16 @@ type Client struct {
 	ServerName string
 	ToolCount  int
 	cmd        *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.Reader
-	closer    io.Closer
-	mu        sync.Mutex
-	writeMu   sync.Mutex
-	reqID     atomic.Uint64
-	pending   map[uint64]chan *Response
-	done      chan struct{}
-	closeOnce sync.Once
-	err       error
+	stdin      io.WriteCloser
+	stdout     io.Reader
+	closer     io.Closer
+	mu         sync.Mutex
+	writeMu    sync.Mutex
+	reqID      atomic.Uint64
+	pending    map[uint64]chan *Response
+	done       chan struct{}
+	closeOnce  sync.Once
+	err        error
 }
 
 // NewStdioClient 启动子进程并建立 stdio JSON-RPC 通信客户端

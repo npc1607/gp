@@ -796,15 +796,18 @@ func (s *Server) handleRun(ctx context.Context, emit func(Event), req Request) {
 	if cfg != nil {
 		baseSysPrompt = cfg.SystemPrompt
 	}
-	var sysParts []string
 	if sysPrompt := strings.TrimSpace(resLoader.BuildSystemPrompt(baseSysPrompt)); sysPrompt != "" {
-		sysParts = append(sysParts, sysPrompt)
+		ag.SetSystemPrompt(sysPrompt)
 	}
-	if extDir := strings.TrimSpace(extReg.RenderDirectoryPrompt()); extDir != "" {
-		sysParts = append(sysParts, extDir)
-	}
-	if len(sysParts) > 0 {
-		ag.SetSystemPrompt(strings.Join(sysParts, "\n\n"))
+	if extReg != nil {
+		ag.RegisterPromptContributors(agent.NewFuncPromptContributor(
+			"extensions.directory",
+			20,
+			nil,
+			func(agent.PromptContext) string {
+				return extReg.RenderDirectoryPrompt()
+			},
+		))
 	}
 
 	if store := s.ensureStore(); store != nil {
@@ -848,9 +851,9 @@ func (s *Server) handleRun(ctx context.Context, emit func(Event), req Request) {
 		switch ev.Type {
 		case agent.EventToolCallStart:
 			emit(Event{
-				ID:   req.ID,
+				ID:    req.ID,
 				Event: EventToolStart,
-				Tool: ev.ToolName,
+				Tool:  ev.ToolName,
 			})
 		case agent.EventToolProgress:
 			emit(Event{

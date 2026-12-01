@@ -179,20 +179,20 @@ type Event struct {
 	SessionID    string           `json:"session_id,omitempty"`
 	Sessions     []SessionSummary `json:"sessions,omitempty"`
 	ContextStats *ContextStats    `json:"context_stats,omitempty"`
-	ApprovalID   string         `json:"approval_id,omitempty"`
-	QuestionID   string         `json:"question_id,omitempty"`
-	Question     string         `json:"question,omitempty"`
-	Options      []string       `json:"options,omitempty"`
-	Text         string         `json:"text,omitempty"`
-	Tool         string         `json:"tool,omitempty"`
-	Args         map[string]any `json:"args,omitempty"`
-	Summary      string         `json:"summary,omitempty"`
-	Code         string         `json:"code,omitempty"`
-	Message      string         `json:"message,omitempty"`
-	AgentName    string         `json:"agent_name,omitempty"`
-	AgentVersion string         `json:"agent_version,omitempty"`
-	Stalled      bool           `json:"stalled,omitempty"`
-	Usage        *Usage         `json:"usage,omitempty"`
+	ApprovalID   string           `json:"approval_id,omitempty"`
+	QuestionID   string           `json:"question_id,omitempty"`
+	Question     string           `json:"question,omitempty"`
+	Options      []string         `json:"options,omitempty"`
+	Text         string           `json:"text,omitempty"`
+	Tool         string           `json:"tool,omitempty"`
+	Args         map[string]any   `json:"args,omitempty"`
+	Summary      string           `json:"summary,omitempty"`
+	Code         string           `json:"code,omitempty"`
+	Message      string           `json:"message,omitempty"`
+	AgentName    string           `json:"agent_name,omitempty"`
+	AgentVersion string           `json:"agent_version,omitempty"`
+	Stalled      bool             `json:"stalled,omitempty"`
+	Usage        *Usage           `json:"usage,omitempty"`
 }
 
 // Terminal 判断该事件是否标志一次运行的结束（不会再有后续事件）。

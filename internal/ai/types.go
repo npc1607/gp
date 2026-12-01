@@ -55,7 +55,7 @@ type Message struct {
 	ThinkingSignature string      `json:"thinking_signature,omitempty"` // Anthropic extended thinking 签名，多轮回传必须原样保留
 	Images            []ImagePart `json:"images,omitempty"`
 	ToolCalls         []ToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID        string      `json:"tool_call_id,omitempty"` // 当 Role == RoleTool 时关联的调用 ID
+	ToolCallID        string      `json:"tool_call_id,omitempty"`  // 当 Role == RoleTool 时关联的调用 ID
 	CacheControl      bool        `json:"cache_control,omitempty"` // 为支持的 Provider (如 Anthropic) 声明 ephemeral 提示词缓存断点
 	Timestamp         time.Time   `json:"timestamp"`
 }

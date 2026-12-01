@@ -228,23 +228,6 @@ func logLedgerDiffs(sessID, channelID string, ledger *compaction.ContextLedger, 
 	}
 }
 
-func (a *AgentInstance) buildModelMessages() []ai.Message {
-	messages := a.sessionTree.GetLinearContext()
-	if sp := a.GetSystemPrompt(); sp != "" {
-		hasSys := false
-		for _, m := range messages {
-			if m.Role == ai.RoleSystem {
-				hasSys = true
-				break
-			}
-		}
-		if !hasSys {
-			messages = append([]ai.Message{ai.NewSystemMessage(sp)}, messages...)
-		}
-	}
-	return messages
-}
-
 // assembleModelMessages 按 E4-A 确定性前缀顺序组装请求消息：
 // [System (cached)] -> [Canonical ContextLedger (cached)] -> [Epoch Frozen WorkingSet (cached)] -> [Epoch Append-Only 近期窗口]。
 func (a *AgentInstance) assembleModelMessages() []ai.Message {
@@ -282,6 +265,8 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 	obsWindow := a.observationMaskWindow
 	obsEpoch := a.observationMaskEpoch
 	ledgerSnap := a.contextLedger.Clone()
+	assembler := a.promptAssembler
+	isInteractive := a.isInteractive
 	wsEnabled := a.workingSetEnabled
 	wsCfg := wsConfigSnapshot{
 		contextWindow:    a.contextWindow,
@@ -346,6 +331,18 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 	maskedWindow, epochID, _, maskedCount, _ := ApplyEpochObservationMaskingWithOffset(window, obsEpoch, obsWindow, priorToolTurns)
 	meta.epochID = epochID
 	meta.epochMaskedCount = maskedCount
+
+	if assembler != nil {
+		pCtx := PromptContext{IsInteractive: isInteractive}
+		if addon := assembler.Assemble(pCtx, effectiveSys); addon != "" {
+			if strings.TrimSpace(effectiveSys) != "" {
+				effectiveSys = effectiveSys + "\n\n" + addon
+			} else {
+				effectiveSys = addon
+			}
+		}
+	}
+
 	meta.sysTokens = compaction.EstimateTextTokens(effectiveSys)
 	meta.ledgerTokens = compaction.EstimateTextTokens(ledgerText)
 	meta.msgsTokens = compaction.EstimateMessagesTokens(maskedWindow)
