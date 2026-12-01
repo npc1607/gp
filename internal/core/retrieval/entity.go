@@ -19,6 +19,7 @@ var (
 	reSpecialCfg = regexp.MustCompile(`\b(?:Makefile|Dockerfile|go\.mod|go\.sum)\b`)
 	reBacktick   = regexp.MustCompile("`([^`\n]{2,64})`")
 	reCamelSym   = regexp.MustCompile(`\b[A-Z][a-zA-Z0-9]{2,}(?:[A-Z][a-z0-9]+)+\b`)
+	reLowerCamel = regexp.MustCompile(`\b[a-z][a-z0-9]{1,}(?:[A-Z][a-zA-Z0-9]*)+\b`)
 	reUpperEnv   = regexp.MustCompile(`\b[A-Z][A-Z0-9_]{2,}(?:=[A-Za-z0-9_.-]+)?\b`)
 	reSnakeID    = regexp.MustCompile(`\b[a-z][a-z0-9]*(?:_[a-z0-9]+){1,4}\b`)
 	rePkgPath    = regexp.MustCompile(`\b[a-z0-9-]+\.[a-z]{2,}/[a-zA-Z0-9_./-]+\b`)
@@ -126,6 +127,9 @@ func ExtractTextEntities(text string) []string {
 		}
 	}
 	for _, m := range reCamelSym.FindAllString(text, -1) {
+		add(m)
+	}
+	for _, m := range reLowerCamel.FindAllString(text, -1) {
 		add(m)
 	}
 	for _, m := range reUpperEnv.FindAllString(text, -1) {

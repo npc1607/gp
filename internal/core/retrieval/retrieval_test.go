@@ -276,3 +276,99 @@ func TestStripUserPromptBoilerplate_CleansWorkingSetAndPreservesPlainMessages(t 
 		t.Fatalf("expected code RoleTool (%v) and plain RoleUser (%v) recalled cleanly without boilerplate interference; hits=%+v", sawTool, sawPlain, res.Hits)
 	}
 }
+
+func TestExtractTextEntities_LowerCamelCase(t *testing.T) {
+	text := "data/job.go: func baseJobListQuery calls iterateJobsForExport for FindJobsForExport"
+	ents := ExtractTextEntities(text)
+	set := make(map[string]struct{}, len(ents))
+	for _, e := range ents {
+		set[e] = struct{}{}
+	}
+	for _, want := range []string{"basejoblistquery", "iteratejobsforexport", "findjobsforexport", "data/job.go"} {
+		if _, ok := set[want]; !ok {
+			t.Fatalf("expected entity %q extracted from text, got %v", want, ents)
+		}
+	}
+}
+
+func TestSelectWorkingSet_QuerySalientPassagePreservesOriginalVector(t *testing.T) {
+	idx := NewIndex(DefaultConfig())
+
+	// Oversized technical doc (> 620 & > 50% of 1000 budget), with target anchor buried in the middle.
+	var docLines []string
+	docLines = append(docLines, "# Repository Job Store Architecture", "package data")
+	for i := 0; i < 90; i++ {
+		docLines = append(docLines, fmt.Sprintf("unrelated boilerplate section %d with generic diagnostic context line", i))
+	}
+	docLines = append(docLines,
+		"func baseJobListQuery(db *sql.DB) string {",
+		"    // Uses keyset pagination via iterateJobsForExport instead of OFFSET scan",
+		"    return `SELECT id FROM jobs WHERE id > ? ORDER BY id ASC LIMIT ?`",
+		"}",
+	)
+	for i := 90; i < 180; i++ {
+		docLines = append(docLines, fmt.Sprintf("trailing unrelated section %d with generic status output line", i))
+	}
+	giantDoc := strings.Join(docLines, "\n")
+
+	// Summary note that shares overlapping words with a short salient snippet.
+	summaryOverlap := "Summary note: baseJobListQuery iterateJobsForExport keyset pagination check"
+
+	entries := []session.LinearEntry{
+		{
+			EntryID: "e_giant_doc",
+			Message: ai.Message{
+				Role:       ai.RoleTool,
+				ToolCallID: "call_giant_doc",
+				Content:    giantDoc,
+			},
+		},
+		{
+			EntryID: "e_summary",
+			Message: ai.NewAssistantMessage(summaryOverlap, ""),
+		},
+		{
+			EntryID: "e_filler",
+			Message: ai.NewUserMessage("unrelated docker buildx deploy note"),
+		},
+	}
+	idx.Sync(entries)
+	origVecBefore := append([]float32(nil), idx.entries[0].Vec...)
+
+	// Active query must condense giantDoc to ~420t salient passage so it fits inside 1000 budget,
+	// while NOT mutating idx.entries[0].Vec!
+	res := idx.SelectWorkingSet("Explain baseJobListQuery and iterateJobsForExport keyset pagination", 1000, nil)
+	if len(res.Hits) == 0 {
+		t.Fatalf("expected hits from SelectWorkingSet, got 0")
+	}
+
+	var giantHit *SearchResult
+	for i := range res.Hits {
+		if res.Hits[i].Entry.EntryID == "e_giant_doc" {
+			giantHit = &res.Hits[i]
+			break
+		}
+	}
+	if giantHit == nil {
+		t.Fatalf("expected oversized e_giant_doc recalled into 1000-token WorkingSet via salient passage, hits=%+v", res.Hits)
+	}
+	if giantHit.Tokens > 460 {
+		t.Fatalf("expected salient passage <= ~420 tokens (with slight margin), got %d", giantHit.Tokens)
+	}
+	if !strings.Contains(giantHit.Rendered, "baseJobListQuery") || !strings.Contains(giantHit.Rendered, "iterateJobsForExport") {
+		t.Fatalf("expected salient passage to preserve hit lines and context, got:\n%s", giantHit.Rendered)
+	}
+	for i, v := range idx.entries[0].Vec {
+		if v != origVecBefore[i] {
+			t.Fatalf("original indexed dense vector was mutated at dim %d!", i)
+		}
+	}
+
+	// "continue" query must NOT trigger salient passage condensation.
+	contRes := idx.SelectWorkingSet("continue", 10000, nil)
+	for _, h := range contRes.Hits {
+		if h.Entry.EntryID == "e_giant_doc" && strings.Contains(h.Rendered, "\n...\n") {
+			t.Fatalf("continue query must not trigger query-salient condensation")
+		}
+	}
+}

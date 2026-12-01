@@ -13,35 +13,37 @@ import (
 
 // Config holds calibrated hyperparameters for hybrid PPR + ACT-R + MMR retrieval.
 type Config struct {
-	EmbedDim         int
-	Alpha            float64
-	PPRIters         int
-	DegreeBeta       float64
-	Lambda           float64
-	Eta              float64
-	ACTRDecay        float64
-	ACTRTauB         float64
-	ACTRS            float64
-	RRFK             float64
-	LogScale         float64
-	RecentSeedWindow int
+	EmbedDim          int
+	Alpha             float64
+	PPRIters          int
+	DegreeBeta        float64
+	Lambda            float64
+	Eta               float64
+	ACTRDecay         float64
+	ACTRTauB          float64
+	ACTRS             float64
+	RRFK              float64
+	LogScale          float64
+	RecentSeedWindow  int
+	HeavyDigestTokens int
 }
 
 // DefaultConfig returns the tuned defaults from gp-context-lab ablation round 2.
 func DefaultConfig() Config {
 	return Config{
-		EmbedDim:         128,
-		Alpha:            0.75,
-		PPRIters:         20,
-		DegreeBeta:       0.4,
-		Lambda:           0.70,
-		Eta:              0.50,
-		ACTRDecay:        0.5,
-		ACTRTauB:         -1.2,
-		ACTRS:            1.0,
-		RRFK:             15.0,
-		LogScale:         120.0,
-		RecentSeedWindow: 5,
+		EmbedDim:          128,
+		Alpha:             0.75,
+		PPRIters:          20,
+		DegreeBeta:        0.4,
+		Lambda:            0.70,
+		Eta:               0.50,
+		ACTRDecay:         0.5,
+		ACTRTauB:          -1.2,
+		ACTRS:             1.0,
+		RRFK:              15.0,
+		LogScale:          120.0,
+		RecentSeedWindow:  5,
+		HeavyDigestTokens: DefaultHeavyDigestTokens,
 	}
 }
 
@@ -124,6 +126,9 @@ func NewIndex(cfg Config) *Index {
 	}
 	if cfg.RecentSeedWindow <= 0 {
 		cfg.RecentSeedWindow = def.RecentSeedWindow
+	}
+	if cfg.HeavyDigestTokens <= 0 {
+		cfg.HeavyDigestTokens = def.HeavyDigestTokens
 	}
 	idx := &Index{
 		cfg:       cfg,
@@ -224,12 +229,44 @@ func (idx *Index) SelectWorkingSet(query string, tokenBudget int, excludeEntryID
 		}
 	}
 
+	// E4-Apex: For active queries (not bare continuation), condense oversized WorkingSet candidates
+	// into query-salient passages while preserving original dense vectors for MMR diversity scoring.
+	var overrides map[int]string
+	trimmedQ := strings.TrimSpace(query)
+	if trimmedQ != "" && !strings.EqualFold(trimmedQ, "continue") {
+		heavyDigest := idx.cfg.HeavyDigestTokens
+		if heavyDigest <= 0 {
+			heavyDigest = DefaultHeavyDigestTokens
+		}
+		oversizeCutoff := tokenBudget / 2
+		if minCut := heavyDigest + 200; oversizeCutoff < minCut {
+			oversizeCutoff = minCut
+		}
+		qEnts := idx.extractor.ExtractQuery(query)
+		limit := len(cands)
+		if limit > 20 {
+			limit = 20
+		}
+		for ci := 0; ci < limit; ci++ {
+			if cands[ci].Tokens > oversizeCutoff {
+				passage, pToks := ExtractQuerySalientPassage(idx.entries[cands[ci].TurnIdx].Rendered, query, qEnts, heavyDigest)
+				if pToks > 0 && pToks < cands[ci].Tokens {
+					if overrides == nil {
+						overrides = make(map[int]string)
+					}
+					overrides[cands[ci].TurnIdx] = passage
+					cands[ci].Tokens = pToks
+				}
+			}
+		}
+	}
+
 	chosen := SelectBudgetedMMR(cands, tokenBudget, idx.cfg.Lambda, idx.cfg.Eta)
 	sort.Slice(chosen, func(i, j int) bool {
 		return chosen[i].TurnIdx < chosen[j].TurnIdx
 	})
 	return QueryResult{
-		Hits:               idx.toSearchResults(chosen, matchedQueryEnts),
+		Hits:               idx.toSearchResults(chosen, matchedQueryEnts, overrides),
 		MatchedEntityCount: len(matchedQueryEnts),
 		BuildMs:            float64(time.Since(start).Microseconds()) / 1000.0,
 	}
@@ -258,13 +295,13 @@ func (idx *Index) SearchTopK(query string, topK int, excludeEntryIDs map[string]
 	}
 	chosen := SelectBudgetedMMR(uniformCands, topK*int(mmrCostFloor), idx.cfg.Lambda, 0)
 	return QueryResult{
-		Hits:               idx.toSearchResults(chosen, matchedQueryEnts),
+		Hits:               idx.toSearchResults(chosen, matchedQueryEnts, nil),
 		MatchedEntityCount: len(matchedQueryEnts),
 		BuildMs:            float64(time.Since(start).Microseconds()) / 1000.0,
 	}
 }
 
-func (idx *Index) toSearchResults(cands []Candidate, queryEnts []string) []SearchResult {
+func (idx *Index) toSearchResults(cands []Candidate, queryEnts []string, renderedOverrides map[int]string) []SearchResult {
 	qSet := make(map[string]struct{}, len(queryEnts))
 	for _, e := range queryEnts {
 		qSet[e] = struct{}{}
@@ -278,12 +315,18 @@ func (idx *Index) toSearchResults(cands []Candidate, queryEnts []string) []Searc
 				matched = append(matched, e)
 			}
 		}
+		rendered := ie.Rendered
+		toks := ie.Tokens
+		if ov, ok := renderedOverrides[c.TurnIdx]; ok && ov != "" {
+			rendered = ov
+			toks = c.Tokens
+		}
 		out = append(out, SearchResult{
 			Entry:           ie.Entry,
 			TurnIdx:         c.TurnIdx,
 			Score:           c.Weight,
-			Tokens:          ie.Tokens,
-			Rendered:        ie.Rendered,
+			Tokens:          toks,
+			Rendered:        rendered,
 			Entities:        ie.Entities,
 			MatchedEntities: matched,
 		})
