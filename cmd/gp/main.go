@@ -19,8 +19,9 @@ import (
 	"gp/internal/modes/interactive"
 	"gp/internal/modes/print"
 	"gp/internal/modes/rpc"
-	_ "gp/plugins/askuser" // 挂载 rpiv-ask-user-question 插件
-	_ "gp/plugins/qoder"   // 挂载 Qoder Provider 插件
+	_ "gp/plugins/askuser"   // 挂载 rpiv-ask-user-question 插件
+	_ "gp/plugins/qoder"     // 挂载 Qoder Provider 插件
+	_ "gp/plugins/websearch" // 挂载内置 web-search 扩展
 )
 
 func defaultDBPath() string {

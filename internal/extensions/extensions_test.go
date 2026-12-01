@@ -859,3 +859,63 @@ actions:
 		t.Fatalf("expected subagent_policy=deny extension hidden from subagent ext_discover, got:\n%s", subRes.Content)
 	}
 }
+
+func TestBuiltinExtensionPriorityOverrideAndDisable(t *testing.T) {
+	RegisterBuiltin(BuiltinExtension{
+		Name: "test-builtin-ext",
+		SpecYAML: []byte(`
+api_version: gp.ext/v1
+name: test-builtin-ext
+description: Builtin test extension
+governance:
+  default_risk: read
+adapter:
+  type: builtin
+actions:
+  - name: ping
+    description: Ping builtin
+    risk: read
+`),
+		GuideMD: []byte("Builtin guide body"),
+	})
+	t.Cleanup(func() { unregisterBuiltin("test-builtin-ext") })
+
+	cwd := t.TempDir()
+	home := t.TempDir()
+
+	// 1. 默认加载 builtin
+	reg1 := NewRegistry(RegistryConfig{Load: LoadOptions{Cwd: cwd, HomeDir: home}})
+	defer reg1.CloseAll()
+	desc1, isErr := reg1.Describe(context.Background(), "test-builtin-ext", "", true, 5)
+	if isErr || !strings.Contains(desc1, "Builtin guide body") {
+		t.Fatalf("expected builtin guide in Describe, got isErr=%v out=%s", isErr, desc1)
+	}
+
+	// 2. 项目级同名 extension.yaml 覆盖 builtin
+	projDir := filepath.Join(cwd, ".gp", "extensions", "test-builtin-ext")
+	_ = os.MkdirAll(projDir, 0o755)
+	_ = os.WriteFile(filepath.Join(projDir, "extension.yaml"), []byte(`
+api_version: gp.ext/v1
+name: test-builtin-ext
+description: Overridden by project
+adapter:
+  type: guide
+guide: GUIDE.md
+`), 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, "GUIDE.md"), []byte("Project override guide"), 0o644)
+
+	reg2 := NewRegistry(RegistryConfig{Load: LoadOptions{Cwd: cwd, HomeDir: home}})
+	defer reg2.CloseAll()
+	desc2, isErr2 := reg2.Describe(context.Background(), "test-builtin-ext", "", true, 5)
+	if isErr2 || !strings.Contains(desc2, "Project override guide") {
+		t.Fatalf("expected project override to replace builtin, got isErr=%v out=%s", isErr2, desc2)
+	}
+
+	// 3. DisabledExtensions 可禁用 builtin
+	reg3 := NewRegistry(RegistryConfig{Load: LoadOptions{Cwd: t.TempDir(), HomeDir: home, DisabledExtensions: []string{"test-builtin-ext"}}})
+	defer reg3.CloseAll()
+	_, isErr3 := reg3.Describe(context.Background(), "test-builtin-ext", "", true, 5)
+	if !isErr3 {
+		t.Fatalf("expected disabled builtin extension to fail Describe")
+	}
+}

@@ -38,12 +38,13 @@ type ExtensionSpec struct {
 	Actions     []ActionSpec    `yaml:"actions,omitempty" json:"actions,omitempty"`
 
 	// 运行时元数据（由 Loader 填充，不参与 YAML 序列化）
-	Dir                string   `yaml:"-" json:"dir,omitempty"`
-	WorkspaceCwd       string   `yaml:"-" json:"-"`
-	FilePath           string   `yaml:"-" json:"file_path,omitempty"`
-	Source             string   `yaml:"-" json:"source,omitempty"` // "global" | "custom" | "project" | "legacy-skill" | "legacy-mcp"
-	GuideText          string   `yaml:"-" json:"-"`
-	ResolvedEnvSecrets []string `yaml:"-" json:"-"`
+	Dir                   string                       `yaml:"-" json:"dir,omitempty"`
+	WorkspaceCwd          string                       `yaml:"-" json:"-"`
+	FilePath              string                       `yaml:"-" json:"file_path,omitempty"`
+	Source                string                       `yaml:"-" json:"source,omitempty"` // "builtin" | "global" | "custom" | "project" | "legacy-skill" | "legacy-mcp"
+	GuideText             string                       `yaml:"-" json:"-"`
+	ResolvedEnvSecrets    []string                     `yaml:"-" json:"-"`
+	BuiltinAdapterFactory func(*ExtensionSpec) Adapter `yaml:"-" json:"-"`
 }
 
 // GovernanceSpec 声明能力包级安全、子 Agent 权限、超时与输出防污染预算
@@ -326,6 +327,8 @@ func (s *ExtensionSpec) Validate() error {
 	switch s.Adapter.Type {
 	case "guide":
 		// 纯文档扩展
+	case "builtin":
+		// 编译期内置 Go 适配器（由 BuiltinAdapterFactory 提供具体实现）
 	case "cli":
 		if strings.TrimSpace(s.Adapter.Command) == "" {
 			return fmt.Errorf("extension %q (cli) missing adapter.command", s.Name)
@@ -520,4 +523,27 @@ func BuildActionSchema(params map[string]ParamSpec) json.RawMessage {
 		return json.RawMessage(`{"type":"object","properties":{}}`)
 	}
 	return ai.SanitizeToolSchema(raw)
+}
+
+// BuildActionDefs 根据 ExtensionSpec.Actions 构建标准化的 ActionDef 列表（供内置/声明式适配器复用）
+func BuildActionDefs(spec *ExtensionSpec) []ActionDef {
+	if spec == nil {
+		return nil
+	}
+	out := make([]ActionDef, 0, len(spec.Actions))
+	for _, act := range spec.Actions {
+		risk := act.Risk
+		if risk == "" {
+			risk = spec.EffectiveDefaultRisk()
+		}
+		out = append(out, ActionDef{
+			Name:        act.Name,
+			Description: act.Description,
+			Risk:        risk,
+			Timeout:     spec.EffectiveTimeout(act.Timeout),
+			InputSchema: BuildActionSchema(act.Params),
+			Tags:        act.Tags,
+		})
+	}
+	return out
 }

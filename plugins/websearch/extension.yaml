@@ -1,0 +1,66 @@
+api_version: gp.ext/v1
+name: web-search
+version: "1.0.0"
+description: Multi-backend web search and clean webpage reader (HTML to readable Markdown).
+use_when: Need live web search results, online documentation, recent releases, error lookups, or clean readable text from an http/https URL.
+avoid_when: Inspecting local repository files, git history, or running local CLI tests.
+guide: GUIDE.md
+
+governance:
+  default_risk: read
+  subagent_policy: read_only
+  output_max_bytes: 20480
+  output_max_lines: 250
+  timeout: 25s
+
+auth:
+  type: bearer
+  token_ref: env://WEB_SEARCH_API_KEY
+  required: false
+
+adapter:
+  type: builtin
+  env:
+    TAVILY_API_KEY: "${TAVILY_API_KEY:-}"
+    BRAVE_API_KEY: "${BRAVE_API_KEY:-}"
+    SERPER_API_KEY: "${SERPER_API_KEY:-}"
+    SEARXNG_URL: "${SEARXNG_URL:-}"
+
+actions:
+  - name: search
+    description: Search the public web across multiple backends (Tavily, Brave, Serper, SearXNG, or keyless DuckDuckGo fallback) and return ranked titles, URLs, and snippets.
+    risk: read
+    tags: ["web", "search", "docs", "research"]
+    params:
+      query:
+        type: string
+        required: true
+        description: Search query keywords or natural-language question
+      limit:
+        type: integer
+        default: 5
+        description: Maximum number of results to return (1-10)
+      backend:
+        type: string
+        default: auto
+        enum: ["auto", "tavily", "brave", "serper", "searxng", "duckduckgo"]
+        description: Search backend; auto picks the first configured backend or falls back to DuckDuckGo
+      time_range:
+        type: string
+        default: ""
+        enum: ["", "day", "week", "month", "year"]
+        description: Optional recency filter when supported by the backend
+
+  - name: fetch_page
+    description: Fetch an http/https webpage and extract clean readable Markdown/text with scripts, styles, and navigation boilerplate removed.
+    risk: read
+    tags: ["web", "fetch", "read", "markdown"]
+    params:
+      url:
+        type: string
+        required: true
+        description: Target http or https URL to fetch
+      max_chars:
+        type: integer
+        default: 8000
+        description: Maximum characters of extracted content to return (500-24000)

@@ -197,6 +197,9 @@ func (r *Registry) ReloadWithOptions(opts LoadOptions) {
 }
 
 func (r *Registry) buildAdapter(spec *ExtensionSpec) Adapter {
+	if spec != nil && spec.BuiltinAdapterFactory != nil {
+		return spec.BuiltinAdapterFactory(spec)
+	}
 	switch spec.Adapter.Type {
 	case "guide":
 		return newGuideAdapter(spec)
