@@ -3,21 +3,31 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 
 	"gp/internal/ai"
+	"gp/internal/core/compaction"
+	"gp/internal/core/retrieval"
 	"gp/internal/tools"
 )
 
 const (
 	DefaultObservationMaskWindow = 5
 	DefaultObservationMaskEpoch  = 16
+	DefaultHeavyTokens           = 2400
+	DefaultHeavyDigestTokens     = retrieval.DefaultHeavyDigestTokens
+	DefaultMinEpochSavings       = 2048
+	DefaultPressureGamma         = 3.0
 
 	defaultObservationMaskWindow = DefaultObservationMaskWindow
 	defaultObservationMaskEpoch  = DefaultObservationMaskEpoch
 	minMaskBytes                 = 400
 	minMaskLines                 = 8
+	minAllowedHeavyTokens        = 1200
 	defaultRestoreMaxLines       = 200
+	heavyDigestHeaderPrefix      = "[重尾工具输出结构化摘要:"
 )
 
 // SetObservationMaskWindow configures how many recent tool-calling turns retain
@@ -48,6 +58,39 @@ func (a *AgentInstance) GetObservationMaskEpoch() int {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.observationMaskEpoch
+}
+
+// SetAdaptiveEpochEnabled toggles the E4-Apex adaptive Ski-Rental + Lyapunov epoch gating engine.
+func (a *AgentInstance) SetAdaptiveEpochEnabled(enabled bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.adaptiveEpochEnabled = enabled
+}
+
+// GetAdaptiveEpochEnabled reports whether the E4-Apex adaptive epoch engine is active.
+func (a *AgentInstance) GetAdaptiveEpochEnabled() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.adaptiveEpochEnabled
+}
+
+// SetHeavyAdmission configures post-consumption heavy-hitter folding thresholds.
+// Positive heavyTokens below 1200 are clamped up to 1200 to avoid write-then-fold cache regressions.
+func (a *AgentInstance) SetHeavyAdmission(heavyTokens, digestTokens int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if heavyTokens <= 0 {
+		a.heavyTokens = DefaultHeavyTokens
+	} else if heavyTokens < minAllowedHeavyTokens {
+		a.heavyTokens = minAllowedHeavyTokens
+	} else {
+		a.heavyTokens = heavyTokens
+	}
+	if digestTokens <= 0 {
+		a.heavyDigestTokens = DefaultHeavyDigestTokens
+	} else {
+		a.heavyDigestTokens = digestTokens
+	}
 }
 
 // applyObservationMasking keeps tool outputs from the most recent windowTurns
@@ -191,16 +234,7 @@ func findToolWindowCutoff(messages []ai.Message, windowTurns int) int {
 }
 
 func maskToolOutputsBefore(messages []ai.Message, boundary int) ([]ai.Message, int) {
-	callNames := make(map[string]string)
-	for _, m := range messages {
-		if m.Role == ai.RoleAssistant {
-			for _, tc := range m.ToolCalls {
-				if tc.ID != "" {
-					callNames[tc.ID] = tc.Function.Name
-				}
-			}
-		}
-	}
+	callNames := collectToolCallNames(messages)
 
 	out := make([]ai.Message, len(messages))
 	copy(out, messages)
@@ -210,26 +244,468 @@ func maskToolOutputsBefore(messages []ai.Message, boundary int) ([]ai.Message, i
 		if out[i].Role != ai.RoleTool {
 			continue
 		}
-		if strings.HasPrefix(out[i].Content, "[已折叠历史工具输出:") || strings.HasPrefix(out[i].Content, "[compacted tool output:") {
+		if isMaskedToolPlaceholder(out[i].Content) {
 			maskedCount++
 			continue
 		}
 		if !shouldMaskObservation(out[i].Content) {
 			continue
 		}
-		toolName := callNames[out[i].ToolCallID]
-		if toolName == "" {
-			toolName = "unknown"
-		}
-		lines := countLines(out[i].Content)
-		sizeStr := formatByteSize(len(out[i].Content))
-		out[i].Content = fmt.Sprintf(
-			"[已折叠历史工具输出: tool=%s call_id=%s | 原文 %d 行 / %s; 若后续确需查看原文，请调用 restore_observation(call_id=%q)]",
-			toolName, out[i].ToolCallID, lines, sizeStr, out[i].ToolCallID,
-		)
+		out[i].Content = formatMaskedToolPlaceholder(callNames[out[i].ToolCallID], out[i].ToolCallID, out[i].Content)
 		maskedCount++
 	}
 	return out, maskedCount
+}
+
+func collectToolCallNames(messages []ai.Message) map[string]string {
+	callNames := make(map[string]string)
+	for _, m := range messages {
+		if m.Role != ai.RoleAssistant {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" {
+				callNames[tc.ID] = tc.Function.Name
+			}
+		}
+	}
+	return callNames
+}
+
+func isMaskedToolPlaceholder(content string) bool {
+	return strings.HasPrefix(content, "[已折叠历史工具输出:") || strings.HasPrefix(content, "[compacted tool output:")
+}
+
+func isHeavyDigestContent(content string) bool {
+	return strings.HasPrefix(content, heavyDigestHeaderPrefix)
+}
+
+func formatMaskedToolPlaceholder(toolName, callID, content string) string {
+	if toolName == "" {
+		toolName = "unknown"
+	}
+	lines := countLines(content)
+	sizeStr := formatByteSize(len(content))
+	return fmt.Sprintf(
+		"[已折叠历史工具输出: tool=%s call_id=%s | 原文 %d 行 / %s; 若后续确需查看原文，请调用 restore_observation(call_id=%q)]",
+		toolName, callID, lines, sizeStr, callID,
+	)
+}
+
+// AdaptiveEpochConfig parameterizes E4-Apex monotonic single-breakpoint Epoch gating,
+// 2-competitive Ski-Rental rent accumulation, Lyapunov spatial pressure, and heavy-hitter folding.
+type AdaptiveEpochConfig struct {
+	MinRecentToolTurns   int
+	MinEpochSavings      int64
+	PressureGamma        float64
+	SoftWindowTokens     int64
+	HeavyTokens          int
+	HeavyDigestTokens    int
+	WorkingSetEnabled    bool
+	WorkingSetBudget     int
+	WorkingSetFloorRatio float64
+	HasUserQuery         bool
+	BaseOverheadTokens   int64
+}
+
+// AdaptiveEpochState stores monotonic Epoch commit coordinates, Ski-Rental holding rent,
+// and closed-loop input_tokens calibration state across turns.
+type AdaptiveEpochState struct {
+	EpochID                 int
+	EpochCommitTurn         int
+	CumEvictRent            float64
+	LastRentEvalTurn        int
+	PrevWSTokens            int64
+	PrevMsgsTokens          int64
+	LastObservedEstTokens   int64
+	LastObservedInputTokens int64
+	TokenScale              float64
+}
+
+func effectiveTokenScale(state AdaptiveEpochState) float64 {
+	if state.TokenScale > 1.0 && !math.IsNaN(state.TokenScale) && !math.IsInf(state.TokenScale, 0) {
+		return math.Min(2.0, state.TokenScale)
+	}
+	return 1.0
+}
+
+// CalibrateContextTokens aligns local token estimation against observed API input_tokens
+// using marginal scaling plus upstream prompt overhead when available.
+func CalibrateContextTokens(estTokens int64, state AdaptiveEpochState) int64 {
+	if estTokens <= 0 {
+		if state.LastObservedInputTokens > 0 {
+			return state.LastObservedInputTokens
+		}
+		return 0
+	}
+	scale := effectiveTokenScale(state)
+	if state.LastObservedInputTokens <= 0 || state.LastObservedEstTokens <= 0 {
+		if scale > 1.0 {
+			return int64(math.Round(float64(estTokens) * scale))
+		}
+		return estTokens
+	}
+	delta := estTokens - state.LastObservedEstTokens
+	projected := state.LastObservedInputTokens + int64(math.Round(float64(delta)*scale))
+	if projected > estTokens {
+		return projected
+	}
+	return estTokens
+}
+
+func isHeavyObservation(content string, heavyTokens int, scale float64) bool {
+	est := float64(compaction.EstimateTextTokens(content))
+	if scale > 1.0 {
+		est *= math.Min(1.8, scale)
+	}
+	return est > float64(heavyTokens)
+}
+
+// ComputeLyapunovPressure returns the deadzoned quadratic Lyapunov drift factor P(rho):
+// P(rho) = 1.0 for rho <= 0.70, and grows nonlinearly above 0.70 as rho -> 1.0.
+func ComputeLyapunovPressure(rho, gamma float64) float64 {
+	if gamma <= 0 {
+		gamma = DefaultPressureGamma
+	}
+	if rho <= 0.70 {
+		return 1.0
+	}
+	excess := math.Min(1.0, (rho-0.70)/0.30)
+	return 1.0 + gamma*(excess*excess)/(1.0-0.75*excess*excess)
+}
+
+// ShouldCommitAdaptiveEpoch evaluates whether advancing the monotonic Epoch commit boundary
+// satisfies the hard negative-ROI guard and 2-competitive Ski-Rental stopping rule under P(rho).
+func ShouldCommitAdaptiveEpoch(
+	deltaEvict int64,
+	lInv int64,
+	curCtxTokens int64,
+	epochCommitTurn int,
+	cumRent float64,
+	cfg AdaptiveEpochConfig,
+) (commit bool, netSaved int64) {
+	if deltaEvict <= 0 {
+		return false, 0
+	}
+
+	floorRatio := cfg.WorkingSetFloorRatio
+	if floorRatio <= 0 || floorRatio > 1.0 {
+		floorRatio = 0.65
+	}
+	wsGrowth := int64(0)
+	if cfg.WorkingSetEnabled && cfg.HasUserQuery && epochCommitTurn == 0 {
+		wsCap := int64(float64(cfg.WorkingSetBudget) * floorRatio)
+		if wsCap <= 0 {
+			wsCap = int64(cfg.WorkingSetBudget)
+		}
+		wsGrowth = deltaEvict
+		if wsCap > 0 && wsCap < wsGrowth {
+			wsGrowth = wsCap
+		}
+	}
+	netSaved = deltaEvict - wsGrowth
+	if netSaved <= 0 {
+		return false, netSaved
+	}
+
+	softLimit := cfg.SoftWindowTokens
+	if softLimit <= 0 {
+		softLimit = int64(float64(compaction.DefaultContextWindow) * 0.80)
+	}
+	rho := float64(curCtxTokens) / float64(softLimit)
+	pressureBoost := ComputeLyapunovPressure(rho, cfg.PressureGamma)
+
+	minSavings := cfg.MinEpochSavings
+	if minSavings <= 0 {
+		minSavings = DefaultMinEpochSavings
+	}
+	if rho > 0.80 {
+		relief := math.Max(0.25, 1.0-0.75*(rho-0.80)/0.40)
+		minSavings = int64(float64(minSavings) * relief)
+	}
+	if capMin := softLimit / 4; capMin > 0 && minSavings > capMin {
+		minSavings = capMin
+	}
+	if netSaved < minSavings {
+		return false, netSaved
+	}
+
+	// Hard negative-ROI guard: never break cache when netSaved < 0.12 * L_inv unless critical pressure (rho >= 0.95).
+	if lInv > 0 && float64(netSaved) < 0.12*float64(lInv) && rho < 0.95 {
+		return false, netSaved
+	}
+
+	rebuildCost := math.Max(0.0, 1.15*float64(lInv)-1.25*float64(netSaved))
+	return cumRent >= rebuildCost/pressureBoost, netSaved
+}
+
+func resolveHeavyThresholds(cfg AdaptiveEpochConfig) (heavyTokens, digestTokens int) {
+	heavyTokens = cfg.HeavyTokens
+	if heavyTokens <= 0 {
+		heavyTokens = DefaultHeavyTokens
+	} else if heavyTokens < minAllowedHeavyTokens {
+		heavyTokens = minAllowedHeavyTokens
+	}
+	digestTokens = cfg.HeavyDigestTokens
+	if digestTokens <= 0 {
+		digestTokens = DefaultHeavyDigestTokens
+	}
+	return heavyTokens, digestTokens
+}
+
+func turnToLocalBoundary(commitTurn, priorToolTurnOffset int, toolIndices []int, msgCount int) int {
+	localCommit := commitTurn - priorToolTurnOffset
+	if localCommit <= 0 {
+		return 0
+	}
+	if localCommit >= len(toolIndices) {
+		return msgCount
+	}
+	return toolIndices[localCommit]
+}
+
+func computeHasAssistantAfter(messages []ai.Message) []bool {
+	hasAsst := make([]bool, len(messages))
+	seenAsst := false
+	for i := len(messages) - 1; i >= 0; i-- {
+		hasAsst[i] = seenAsst
+		if messages[i].Role == ai.RoleAssistant {
+			seenAsst = true
+		}
+	}
+	return hasAsst
+}
+
+// ApplyAdaptiveEpochObservationMasking applies E4-Apex monotonic single-breakpoint Epoch masking,
+// 2-competitive Ski-Rental + Lyapunov gating, and post-consumption heavy-hitter structural folding.
+func ApplyAdaptiveEpochObservationMasking(
+	messages []ai.Message,
+	priorToolTurnOffset int,
+	state AdaptiveEpochState,
+	cfg AdaptiveEpochConfig,
+) (out []ai.Message, nextState AdaptiveEpochState, freezeBoundary int, maskedCount int, switched bool) {
+	if priorToolTurnOffset < 0 {
+		priorToolTurnOffset = 0
+	}
+	nextState = state
+	if nextState.EpochCommitTurn < 0 {
+		nextState.EpochCommitTurn = 0
+	}
+	if cfg.MinRecentToolTurns <= 0 || len(messages) == 0 {
+		return messages, nextState, 0, 0, false
+	}
+
+	toolIndices := findToolTurnIndices(messages)
+	localToolTurns := len(toolIndices)
+	globalTotalTurns := priorToolTurnOffset + localToolTurns
+
+	heavyTokens, digestTokens := resolveHeavyThresholds(cfg)
+	callNames := collectToolCallNames(messages)
+	hasAsstAfter := computeHasAssistantAfter(messages)
+
+	curBoundary := turnToLocalBoundary(nextState.EpochCommitTurn, priorToolTurnOffset, toolIndices, len(messages))
+	candCommitTurn := globalTotalTurns - cfg.MinRecentToolTurns
+	if candCommitTurn < 0 {
+		candCommitTurn = 0
+	}
+	candBoundary := turnToLocalBoundary(candCommitTurn, priorToolTurnOffset, toolIndices, len(messages))
+
+	// Compute heavy-hitter digests (post-consumption) and effective token sizes from curBoundary onward.
+	heavyDigests := make(map[int]string)
+	effTokens := make([]int64, len(messages))
+	var curRecentToks int64
+	var deltaEvict int64
+
+	for i := 0; i < curBoundary; i++ {
+		if messages[i].Role == ai.RoleTool && !isMaskedToolPlaceholder(messages[i].Content) && shouldMaskObservation(messages[i].Content) {
+			ph := formatMaskedToolPlaceholder(callNames[messages[i].ToolCallID], messages[i].ToolCallID, messages[i].Content)
+			effTokens[i] = compaction.EstimateTextTokens(ph)
+		} else {
+			effTokens[i] = compaction.EstimateMessageTokens(messages[i])
+		}
+		curRecentToks += effTokens[i]
+	}
+
+	heavyScale := effectiveTokenScale(nextState)
+	for i := curBoundary; i < len(messages); i++ {
+		m := messages[i]
+		if m.Role == ai.RoleTool && hasAsstAfter[i] && !isMaskedToolPlaceholder(m.Content) && !isHeavyDigestContent(m.Content) {
+			if isHeavyObservation(m.Content, heavyTokens, heavyScale) {
+				digest := CondenseStructuralObservation(callNames[m.ToolCallID], m.ToolCallID, m.Content, digestTokens)
+				heavyDigests[i] = digest
+				effTokens[i] = compaction.EstimateTextTokens(digest) + 4
+			} else {
+				effTokens[i] = compaction.EstimateMessageTokens(m)
+			}
+		} else {
+			effTokens[i] = compaction.EstimateMessageTokens(m)
+		}
+		curRecentToks += effTokens[i]
+
+		if i < candBoundary && m.Role == ai.RoleTool && !isMaskedToolPlaceholder(m.Content) && shouldMaskObservation(m.Content) {
+			ph := formatMaskedToolPlaceholder(callNames[m.ToolCallID], m.ToolCallID, m.Content)
+			phTok := compaction.EstimateTextTokens(ph) + 4
+			if effTokens[i] > phTok {
+				deltaEvict += effTokens[i] - phTok
+			}
+		}
+	}
+
+	freezeBoundary = curBoundary
+	if candCommitTurn > nextState.EpochCommitTurn && candBoundary > curBoundary {
+		if globalTotalTurns > nextState.LastRentEvalTurn {
+			nextState.LastRentEvalTurn = globalTotalTurns
+			if deltaEvict > 0 {
+				nextState.CumEvictRent += 0.10 * float64(deltaEvict)
+			}
+		}
+		lInv := nextState.PrevWSTokens + nextState.PrevMsgsTokens
+		if nextState.PrevMsgsTokens <= 0 {
+			lInv = nextState.PrevWSTokens + curRecentToks
+		}
+		curCtxTokens := CalibrateContextTokens(cfg.BaseOverheadTokens+nextState.PrevWSTokens+curRecentToks, nextState)
+		if commit, _ := ShouldCommitAdaptiveEpoch(deltaEvict, lInv, curCtxTokens, nextState.EpochCommitTurn, nextState.CumEvictRent, cfg); commit {
+			nextState.EpochCommitTurn = candCommitTurn
+			nextState.EpochID++
+			nextState.CumEvictRent = 0
+			freezeBoundary = candBoundary
+			switched = true
+		}
+	}
+
+	out, maskedCount = maskToolOutputsBefore(messages, freezeBoundary)
+	for idx, digest := range heavyDigests {
+		if idx >= freezeBoundary && digest != "" {
+			out[idx].Content = digest
+		}
+	}
+	return out, nextState, freezeBoundary, maskedCount, switched
+}
+
+// PreviewAdaptiveEpochMasking renders a read-only masked view at the current committed Epoch boundary
+// plus heavy-hitter folding without mutating Ski-Rental rent state.
+func PreviewAdaptiveEpochMasking(
+	messages []ai.Message,
+	priorToolTurnOffset int,
+	state AdaptiveEpochState,
+	cfg AdaptiveEpochConfig,
+) []ai.Message {
+	if len(messages) == 0 || cfg.MinRecentToolTurns <= 0 {
+		return messages
+	}
+	if priorToolTurnOffset < 0 {
+		priorToolTurnOffset = 0
+	}
+	toolIndices := findToolTurnIndices(messages)
+	boundary := turnToLocalBoundary(state.EpochCommitTurn, priorToolTurnOffset, toolIndices, len(messages))
+	out, _ := maskToolOutputsBefore(messages, boundary)
+
+	heavyTokens, digestTokens := resolveHeavyThresholds(cfg)
+	heavyScale := effectiveTokenScale(state)
+	callNames := collectToolCallNames(messages)
+	hasAsstAfter := computeHasAssistantAfter(messages)
+	for i := boundary; i < len(out); i++ {
+		m := out[i]
+		if m.Role == ai.RoleTool && hasAsstAfter[i] && !isMaskedToolPlaceholder(m.Content) && !isHeavyDigestContent(m.Content) {
+			if isHeavyObservation(m.Content, heavyTokens, heavyScale) {
+				out[i].Content = CondenseStructuralObservation(callNames[m.ToolCallID], m.ToolCallID, m.Content, digestTokens)
+			}
+		}
+	}
+	return out
+}
+
+// CondenseStructuralObservation folds an oversized post-consumption tool output into a structure-preserving
+// head + structural anchors + tail digest capped around maxTokens, keeping a restore_observation handle.
+func CondenseStructuralObservation(toolName, callID, content string, maxTokens int) string {
+	if maxTokens <= 0 {
+		maxTokens = DefaultHeavyDigestTokens
+	}
+	if toolName == "" {
+		toolName = "unknown"
+	}
+	lines := strings.Split(content, "\n")
+	origTokens := compaction.EstimateTextTokens(content)
+	header := fmt.Sprintf(
+		"%s tool=%s call_id=%s | 原文 %d 行 / %s (约 %d tokens); 如需查看原文细节，请调用 restore_observation(call_id=%q)]",
+		heavyDigestHeaderPrefix, toolName, callID, len(lines), formatByteSize(len(content)), origTokens, callID,
+	)
+	if len(lines) <= 12 {
+		return header + "\n" + content
+	}
+
+	bodyBudget := maxTokens - int(compaction.EstimateTextTokens(header)) - 8
+	if bodyBudget < 120 {
+		bodyBudget = maxTokens
+	}
+
+	type linePick struct {
+		idx int
+		txt string
+	}
+	picked := make(map[int]bool)
+	usedToks := 0
+	var picks []linePick
+
+	addLine := func(idx int) bool {
+		if idx < 0 || idx >= len(lines) || picked[idx] {
+			return true
+		}
+		ln := lines[idx]
+		if len(ln) > 360 {
+			ln = retrieval.TruncateUTF8Bytes(ln, 360) + "..."
+		}
+		tk := int(compaction.EstimateTextTokens(ln)) + 1
+		if usedToks+tk > bodyBudget && len(picks) > 0 {
+			return false
+		}
+		picked[idx] = true
+		picks = append(picks, linePick{idx: idx, txt: ln})
+		usedToks += tk
+		return true
+	}
+
+	headCap := bodyBudget * 35 / 100
+	for i := 0; i < len(lines) && usedToks < headCap; i++ {
+		if !addLine(i) {
+			break
+		}
+	}
+	tailCap := usedToks + bodyBudget*25/100
+	for i := len(lines) - 1; i >= 0 && usedToks < tailCap; i-- {
+		if !addLine(i) {
+			break
+		}
+	}
+	for i := 0; i < len(lines) && usedToks < bodyBudget; i++ {
+		if picked[i] {
+			continue
+		}
+		if retrieval.IsStructuralAnchorLine(strings.TrimSpace(lines[i])) {
+			if !addLine(i) {
+				break
+			}
+		}
+	}
+
+	sort.Slice(picks, func(i, j int) bool { return picks[i].idx < picks[j].idx })
+
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteByte('\n')
+	prev := -1
+	for _, p := range picks {
+		if prev >= 0 && p.idx > prev+1 {
+			fmt.Fprintf(&b, "... [%d lines omitted; call_id=%s] ...\n", p.idx-prev-1, callID)
+		}
+		b.WriteString(p.txt)
+		b.WriteByte('\n')
+		prev = p.idx
+	}
+	if prev >= 0 && prev < len(lines)-1 {
+		fmt.Fprintf(&b, "... [%d trailing lines omitted; call_id=%s] ...", len(lines)-1-prev, callID)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func shouldMaskObservation(content string) bool {

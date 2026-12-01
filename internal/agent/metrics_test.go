@@ -200,6 +200,7 @@ func TestCompact_FreezesLedgerWithinSameEpochAndUpdatesOnNextEpoch(t *testing.T)
 	}
 
 	ag := NewAgent("freeze-epoch-agent", "worker", prov, "claude-4-sonnet", tools.NewRegistry())
+	ag.SetAdaptiveEpochEnabled(false)
 	ag.SetStorage(store)
 	st, err := session.NewSessionTree("freeze-epoch-agent", store)
 	if err != nil {
@@ -232,6 +233,7 @@ func TestCompact_FreezesLedgerWithinSameEpochAndUpdatesOnNextEpoch(t *testing.T)
 	st.AppendMessage(ai.NewAssistantMessage("follow up reply", ""))
 
 	reloaded := NewAgent("freeze-epoch-agent", "worker", prov, "claude-4-sonnet", tools.NewRegistry())
+	reloaded.SetAdaptiveEpochEnabled(false)
 	reloaded.SetStorage(store)
 	reloadedTree, err := session.NewSessionTree("freeze-epoch-agent", store)
 	if err != nil {

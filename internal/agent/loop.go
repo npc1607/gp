@@ -304,6 +304,9 @@ func runReActLoop(ctx context.Context, a *AgentInstance, sessTaskID string) (str
 				Turn:  turn,
 				Usage: latestUsage,
 			})
+		} else if latestUsage != nil && latestUsage.InputTokens > 0 {
+			estTotal := compaction.EstimateMessagesTokens(messages) + ctxMeta.toolsTokens
+			a.RecordObservedInputTokens(estTotal, latestUsage.InputTokens)
 		}
 
 		if taskTree != nil {

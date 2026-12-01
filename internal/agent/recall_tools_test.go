@@ -157,6 +157,7 @@ func TestRecallEntriesTool_BoundaryAndLosslessAcrossCompaction(t *testing.T) {
 
 func TestEpoch16FrozenMasking_LCPPrefixStabilityAndE4AOrder(t *testing.T) {
 	ag := NewAgent("epoch-lcp-test", "worker", nil, "claude-4-sonnet", tools.NewRegistry())
+	ag.SetAdaptiveEpochEnabled(false)
 	ag.SetSystemPrompt("Base System Rules")
 	if ag.GetObservationMaskEpoch() != 16 {
 		t.Fatalf("expected default observation mask epoch == 16, got %d", ag.GetObservationMaskEpoch())
@@ -276,6 +277,7 @@ func TestEpoch16ToolTurns_ThreeEpochs_Epoch0BytesImmutable(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	ag := NewAgent("three-epoch-lcp", "worker", nil, "claude-4-sonnet", tools.NewRegistry())
+	ag.SetAdaptiveEpochEnabled(false)
 	ag.SetSystemPrompt("sys prompt")
 	ag.SetStorage(store)
 	st, err := session.NewSessionTree("three-epoch-lcp", store)
@@ -452,6 +454,7 @@ func TestWorkingSet_EpochFrozenZeroJitterAndRefreshesOnTransition(t *testing.T) 
 	}
 
 	ag := NewAgent("ws-frozen", "worker", prov, "claude-4-sonnet", tools.NewRegistry())
+	ag.SetAdaptiveEpochEnabled(false)
 	ag.SetSystemPrompt("sys rules")
 	ag.SetStorage(store)
 	st, err := session.NewSessionTree("ws-frozen", store)
@@ -537,6 +540,7 @@ func TestWorkingSet_EpochFrozenZeroJitterAndRefreshesOnTransition(t *testing.T) 
 
 	// Cold reload into a fresh AgentInstance (RPC pattern) in SAME Epoch #1 must also reuse frozen WorkingSet!
 	reloaded := NewAgent("ws-frozen", "worker", prov, "claude-4-sonnet", tools.NewRegistry())
+	reloaded.SetAdaptiveEpochEnabled(false)
 	reloaded.SetSystemPrompt("sys rules")
 	reloadedTree, err := session.NewSessionTree("ws-frozen", store)
 	if err != nil {
@@ -604,6 +608,7 @@ func TestWorkingSet_RecallsMaskedAndCompactedAndSuppressesSuperseded(t *testing.
 	}
 
 	ag := NewAgent("ws-both", "sys", prov, "claude-4-sonnet", tools.NewRegistry())
+	ag.SetAdaptiveEpochEnabled(false)
 	ag.SetStorage(store)
 	st, err := session.NewSessionTree("ws-both", store)
 	if err != nil {
@@ -860,6 +865,7 @@ func TestWorkingSet_LegacySnapshotWithoutSchemaV2RebuildsAndStaysFrozen(t *testi
 
 	// First load: legacy snapshot without schema_version==2 must be ignored and rebuilt cleanly!
 	ag := NewAgent(sessID, "worker", nil, "claude-4-sonnet", tools.NewRegistry())
+	ag.SetAdaptiveEpochEnabled(false)
 	ag.SetSystemPrompt("base system prompt")
 	ag.SetSessionTree(st)
 	ag.SetStorage(store)
@@ -923,6 +929,7 @@ func TestWorkingSet_LegacySnapshotWithoutSchemaV2RebuildsAndStaysFrozen(t *testi
 	}
 
 	reloaded := NewAgent(sessID, "worker", nil, "claude-4-sonnet", tools.NewRegistry())
+	reloaded.SetAdaptiveEpochEnabled(false)
 	reloaded.SetSystemPrompt("base system prompt")
 	reloadedTree, err := session.NewSessionTree(sessID, store)
 	if err != nil {

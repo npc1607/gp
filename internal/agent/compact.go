@@ -18,7 +18,9 @@ import (
 const (
 	contextLedgerDocKey          = "context_ledger"
 	workingSetDocKey             = "working_set_cache"
+	adaptiveEpochDocKey          = "adaptive_epoch_state"
 	workingSetSchemaVersion      = 2
+	adaptiveEpochSchemaVersion   = 1
 	strategyModeE4APR1           = "e4a_pr1"
 	strategyModeE4APR2           = "e4a_pr2"
 	defaultWorkingSetBudgetRatio = 0.08
@@ -50,9 +52,11 @@ func (a *AgentInstance) SetContextWindow(tokens int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if tokens <= 0 {
-		a.contextWindow = compaction.ResolveContextWindow(a.modelName)
+		a.explicitContextWindow = false
+		a.contextWindow = ai.ResolveContextWindow(a.provider, "", a.modelName)
 		return
 	}
+	a.explicitContextWindow = true
 	a.contextWindow = tokens
 }
 
@@ -60,12 +64,13 @@ func (a *AgentInstance) SetContextWindow(tokens int64) {
 func (a *AgentInstance) GetContextWindow() int64 {
 	a.mu.RLock()
 	cw := a.contextWindow
+	prov := a.provider
 	modelName := a.modelName
 	a.mu.RUnlock()
 	if cw > 0 {
 		return cw
 	}
-	return compaction.ResolveContextWindow(modelName)
+	return ai.ResolveContextWindow(prov, "", modelName)
 }
 
 // SetAutoCompactThreshold 设置自动压缩触发阈值比例（如 0.80 表示达到 80% 时触发；<= 0 禁用自动压缩）
@@ -256,6 +261,36 @@ type workingSetSnapshot struct {
 	MatchedEntities int    `json:"matched_entities"`
 }
 
+type adaptiveEpochSnapshot struct {
+	SchemaVersion           int     `json:"schema_version"`
+	EpochID                 int     `json:"epoch_id"`
+	EpochCommitTurn         int     `json:"epoch_commit_turn"`
+	CumEvictRent            float64 `json:"cum_evict_rent"`
+	LastRentEvalTurn        int     `json:"last_rent_eval_turn"`
+	PrevWSTokens            int64   `json:"prev_ws_tokens"`
+	PrevMsgsTokens          int64   `json:"prev_msgs_tokens"`
+	LastObservedEstTokens   int64   `json:"last_observed_est_tokens,omitempty"`
+	LastObservedInputTokens int64   `json:"last_observed_input_tokens,omitempty"`
+	TokenScale              float64 `json:"token_scale,omitempty"`
+	CompactionAnchorID      string  `json:"compaction_anchor_id,omitempty"`
+}
+
+func toAdaptiveEpochSnapshot(st AdaptiveEpochState, anchorID string) adaptiveEpochSnapshot {
+	return adaptiveEpochSnapshot{
+		SchemaVersion:           adaptiveEpochSchemaVersion,
+		EpochID:                 st.EpochID,
+		EpochCommitTurn:         st.EpochCommitTurn,
+		CumEvictRent:            st.CumEvictRent,
+		LastRentEvalTurn:        st.LastRentEvalTurn,
+		PrevWSTokens:            st.PrevWSTokens,
+		PrevMsgsTokens:          st.PrevMsgsTokens,
+		LastObservedEstTokens:   st.LastObservedEstTokens,
+		LastObservedInputTokens: st.LastObservedInputTokens,
+		TokenScale:              st.TokenScale,
+		CompactionAnchorID:      anchorID,
+	}
+}
+
 func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemblyMeta) {
 	start := time.Now()
 
@@ -264,6 +299,9 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 	sp := a.systemPrompt
 	obsWindow := a.observationMaskWindow
 	obsEpoch := a.observationMaskEpoch
+	adaptiveEnabled := a.adaptiveEpochEnabled
+	adaptiveState := a.adaptiveEpoch
+	adaptiveAnchor := a.adaptiveEpochAnchorID
 	ledgerSnap := a.contextLedger.Clone()
 	assembler := a.promptAssembler
 	isInteractive := a.isInteractive
@@ -277,7 +315,7 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 		toolsTokens:      a.lastToolsTokens,
 	}
 	if wsCfg.contextWindow <= 0 {
-		wsCfg.contextWindow = compaction.ResolveContextWindow(a.modelName)
+		wsCfg.contextWindow = ai.ResolveContextWindow(a.provider, "", a.modelName)
 	}
 	cachedWS := workingSetSnapshot{
 		Initialized:     a.lastWSInitialized,
@@ -288,6 +326,15 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 		Tokens:          a.lastWSTokens,
 		Entries:         a.lastWSEntries,
 		MatchedEntities: a.lastWSMatchedEntities,
+	}
+	epochCfgBase := AdaptiveEpochConfig{
+		MinRecentToolTurns:   obsWindow,
+		MinEpochSavings:      a.minEpochSavings,
+		PressureGamma:        a.pressureGamma,
+		HeavyTokens:          a.heavyTokens,
+		HeavyDigestTokens:    a.heavyDigestTokens,
+		WorkingSetEnabled:    wsEnabled,
+		WorkingSetFloorRatio: wsCfg.floorRatio,
 	}
 	a.mu.RUnlock()
 
@@ -313,6 +360,7 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 	linearEntries, priorToolTurns, anchorID := st.GetLinearState()
 	effectiveSys := sp
 	foundExistingSys := false
+	hasUserQuery := false
 	window := make([]ai.Message, 0, len(linearEntries))
 	windowIndices := make([]int, 0, len(linearEntries))
 	for i, le := range linearEntries {
@@ -324,13 +372,12 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 			}
 			continue
 		}
+		if le.Message.Role == ai.RoleUser && strings.TrimSpace(retrieval.StripUserPromptBoilerplate(le.Message.Content)) != "" {
+			hasUserQuery = true
+		}
 		window = append(window, le.Message)
 		windowIndices = append(windowIndices, i)
 	}
-
-	maskedWindow, epochID, _, maskedCount, _ := ApplyEpochObservationMaskingWithOffset(window, obsEpoch, obsWindow, priorToolTurns)
-	meta.epochID = epochID
-	meta.epochMaskedCount = maskedCount
 
 	if assembler != nil {
 		pCtx := PromptContext{IsInteractive: isInteractive}
@@ -345,6 +392,42 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 
 	meta.sysTokens = compaction.EstimateTextTokens(effectiveSys)
 	meta.ledgerTokens = compaction.EstimateTextTokens(ledgerText)
+
+	var (
+		maskedWindow []ai.Message
+		epochID      int
+		maskedCount  int
+		nextEpoch    AdaptiveEpochState
+	)
+	if adaptiveEnabled {
+		if anchorID != "" && adaptiveAnchor != anchorID {
+			// Preserve monotonicity across compactions while resetting invalidated prefix history to the post-compaction window.
+			if adaptiveState.EpochCommitTurn < priorToolTurns {
+				adaptiveState.EpochCommitTurn = priorToolTurns
+			}
+			adaptiveState.CumEvictRent = 0
+			adaptiveState.PrevMsgsTokens = 0
+			adaptiveState.LastObservedEstTokens = 0
+			adaptiveState.LastObservedInputTokens = 0
+		}
+		baseOverhead := meta.sysTokens + wsCfg.toolsTokens + meta.ledgerTokens
+		softLimit := int64(float64(wsCfg.contextWindow) * wsCfg.compactThreshold)
+		if softLimit <= 0 {
+			softLimit = wsCfg.contextWindow
+		}
+		epochCfg := epochCfgBase
+		epochCfg.SoftWindowTokens = softLimit
+		epochCfg.WorkingSetBudget = computeWorkingSetBudget(wsCfg, baseOverhead)
+		epochCfg.HasUserQuery = hasUserQuery
+		epochCfg.BaseOverheadTokens = baseOverhead
+
+		maskedWindow, nextEpoch, _, maskedCount, _ = ApplyAdaptiveEpochObservationMasking(window, priorToolTurns, adaptiveState, epochCfg)
+		epochID = nextEpoch.EpochID
+	} else {
+		maskedWindow, epochID, _, maskedCount, _ = ApplyEpochObservationMaskingWithOffset(window, obsEpoch, obsWindow, priorToolTurns)
+	}
+	meta.epochID = epochID
+	meta.epochMaskedCount = maskedCount
 	meta.msgsTokens = compaction.EstimateMessagesTokens(maskedWindow)
 
 	var wsText string
@@ -420,6 +503,20 @@ func (a *AgentInstance) assembleModelMessagesWithMetrics() ([]ai.Message, assemb
 		})
 	}
 	out = append(out, maskedWindow...)
+
+	if adaptiveEnabled {
+		nextEpoch.PrevWSTokens = meta.workingSetTokens
+		nextEpoch.PrevMsgsTokens = meta.msgsTokens
+		a.mu.Lock()
+		changed := a.adaptiveEpoch != nextEpoch || a.adaptiveEpochAnchorID != anchorID
+		a.adaptiveEpoch = nextEpoch
+		a.adaptiveEpochAnchorID = anchorID
+		a.mu.Unlock()
+		if changed {
+			a.persistAdaptiveEpochSnapshot(context.Background(), toAdaptiveEpochSnapshot(nextEpoch, anchorID))
+		}
+	}
+
 	meta.contextBuildMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return out, meta
 }
@@ -501,6 +598,106 @@ func (a *AgentInstance) persistWorkingSetSnapshot(ctx context.Context, snap work
 	})
 }
 
+func (a *AgentInstance) loadPersistedAdaptiveEpoch() {
+	a.mu.RLock()
+	store := a.store
+	sessID := a.sessionIDLocked()
+	a.mu.RUnlock()
+
+	if store == nil || sessID == "" {
+		return
+	}
+	raw, ok, err := store.GetDocument(sessID, adaptiveEpochDocKey)
+	if err != nil || !ok || len(raw) == 0 {
+		return
+	}
+	var snap adaptiveEpochSnapshot
+	if json.Unmarshal(raw, &snap) != nil || snap.SchemaVersion != adaptiveEpochSchemaVersion {
+		return
+	}
+	if snap.EpochID < 0 {
+		snap.EpochID = 0
+	}
+	if snap.EpochCommitTurn < 0 {
+		snap.EpochCommitTurn = 0
+	}
+	if snap.CumEvictRent < 0 {
+		snap.CumEvictRent = 0
+	}
+	if snap.TokenScale < 1.0 {
+		snap.TokenScale = 0
+	} else if snap.TokenScale > 2.0 {
+		snap.TokenScale = 2.0
+	}
+	a.mu.Lock()
+	a.adaptiveEpoch = AdaptiveEpochState{
+		EpochID:                 snap.EpochID,
+		EpochCommitTurn:         snap.EpochCommitTurn,
+		CumEvictRent:            snap.CumEvictRent,
+		LastRentEvalTurn:        snap.LastRentEvalTurn,
+		PrevWSTokens:            snap.PrevWSTokens,
+		PrevMsgsTokens:          snap.PrevMsgsTokens,
+		LastObservedEstTokens:   snap.LastObservedEstTokens,
+		LastObservedInputTokens: snap.LastObservedInputTokens,
+		TokenScale:              snap.TokenScale,
+	}
+	a.adaptiveEpochAnchorID = snap.CompactionAnchorID
+	a.mu.Unlock()
+}
+
+// RecordObservedInputTokens updates closed-loop marginal token calibration from API usage
+// so both AdaptiveEpoch pressure and auto-compaction account for code density and upstream prompt overhead.
+func (a *AgentInstance) RecordObservedInputTokens(estTotalTokens, actualInputTokens int64) {
+	if estTotalTokens <= 0 || actualInputTokens <= 0 {
+		return
+	}
+	a.mu.Lock()
+	prevEst := a.adaptiveEpoch.LastObservedEstTokens
+	prevIn := a.adaptiveEpoch.LastObservedInputTokens
+	scale := effectiveTokenScale(a.adaptiveEpoch)
+	if prevEst > 0 && prevIn > 0 && estTotalTokens > prevEst+400 && actualInputTokens > prevIn {
+		marginal := float64(actualInputTokens-prevIn) / float64(estTotalTokens-prevEst)
+		if marginal < 1.0 {
+			marginal = 1.0
+		} else if marginal > 2.0 {
+			marginal = 2.0
+		}
+		if scale <= 1.0 {
+			scale = marginal
+		} else {
+			scale = 0.6*scale + 0.4*marginal
+		}
+	}
+	a.adaptiveEpoch.LastObservedEstTokens = estTotalTokens
+	a.adaptiveEpoch.LastObservedInputTokens = actualInputTokens
+	a.adaptiveEpoch.TokenScale = scale
+	snap := toAdaptiveEpochSnapshot(a.adaptiveEpoch, a.adaptiveEpochAnchorID)
+	a.mu.Unlock()
+
+	a.persistAdaptiveEpochSnapshot(context.Background(), snap)
+}
+
+func (a *AgentInstance) persistAdaptiveEpochSnapshot(ctx context.Context, snap adaptiveEpochSnapshot) {
+	a.mu.RLock()
+	store := a.store
+	sessID := a.sessionIDLocked()
+	a.mu.RUnlock()
+
+	if store == nil || sessID == "" {
+		return
+	}
+	data, err := json.Marshal(snap)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = store.Commit(ctx, func(tx storage.Transaction) error {
+		return tx.SetDocument(sessID, adaptiveEpochDocKey, data)
+	})
+}
+
 func computeWorkingSetBudget(cfg wsConfigSnapshot, fixedTokens int64) int {
 	cw := cfg.contextWindow
 	if cw <= 0 {
@@ -567,7 +764,7 @@ func latestUserQuery(branchEntries []session.LinearEntry) (queryText, entryID st
 }
 
 func isCompactedToolPlaceholder(content string) bool {
-	return strings.HasPrefix(content, "[已折叠历史工具输出:") || strings.HasPrefix(content, "[compacted tool output:")
+	return isMaskedToolPlaceholder(content) || isHeavyDigestContent(content)
 }
 
 // classifyBranchEntries aligns the masked active window back to lossless branch entries and classifies
@@ -737,9 +934,15 @@ func (a *AgentInstance) currentEpochIDLocked(st interface {
 		return 0
 	}
 	a.mu.RLock()
+	adaptiveEnabled := a.adaptiveEpochEnabled
+	adaptiveEpochID := a.adaptiveEpoch.EpochID
 	obsWindow := a.observationMaskWindow
 	obsEpoch := a.observationMaskEpoch
 	a.mu.RUnlock()
+
+	if adaptiveEnabled {
+		return adaptiveEpochID
+	}
 
 	raw, priorToolTurns := st.GetLinearContextWithToolOffset()
 	window := make([]ai.Message, 0, len(raw))
@@ -885,7 +1088,11 @@ func (a *AgentInstance) maybeAutoCompactWithMeta(ctx context.Context, messages [
 	if cw <= 0 || threshold <= 0 || len(messages) <= 6 {
 		return messages, assemblyMeta{}, false
 	}
-	est := compaction.EstimateMessagesTokens(messages) + toolsTokens
+	rawEst := compaction.EstimateMessagesTokens(messages) + toolsTokens
+	a.mu.RLock()
+	epochState := a.adaptiveEpoch
+	a.mu.RUnlock()
+	est := CalibrateContextTokens(rawEst, epochState)
 	limit := int64(float64(cw) * threshold)
 	if est < limit {
 		return messages, assemblyMeta{}, false

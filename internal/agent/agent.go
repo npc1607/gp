@@ -84,9 +84,17 @@ type AgentInstance struct {
 	systemPrompt           string
 	thinkingLevel          string
 	contextWindow          int64
+	explicitContextWindow  bool
 	autoCompactThreshold   float64
 	observationMaskWindow  int
 	observationMaskEpoch   int
+	adaptiveEpochEnabled   bool
+	minEpochSavings        int64
+	pressureGamma          float64
+	heavyTokens            int
+	heavyDigestTokens      int
+	adaptiveEpoch          AdaptiveEpochState
+	adaptiveEpochAnchorID  string
 	channelID              string
 	contextLedger          *compaction.ContextLedger
 	lastPersistedLedgerVer int
@@ -123,10 +131,15 @@ func NewAgent(id, roleName string, provider ai.Provider, modelName string, reg *
 		provider:               provider,
 		modelName:              modelName,
 		maxTurns:               500,
-		contextWindow:          compaction.ResolveContextWindow(modelName),
+		contextWindow:          ai.ResolveContextWindow(provider, "", modelName),
 		autoCompactThreshold:   0.80,
 		observationMaskWindow:  defaultObservationMaskWindow,
 		observationMaskEpoch:   defaultObservationMaskEpoch,
+		adaptiveEpochEnabled:   true,
+		minEpochSavings:        DefaultMinEpochSavings,
+		pressureGamma:          DefaultPressureGamma,
+		heavyTokens:            DefaultHeavyTokens,
+		heavyDigestTokens:      DefaultHeavyDigestTokens,
 		contextLedger:          compaction.NewContextLedger(),
 		lastPersistedLedgerVer: -1,
 		workingSetEnabled:      true,
@@ -171,7 +184,8 @@ func (a *AgentInstance) SetModelName(m string) {
 	defer a.mu.Unlock()
 	if m != "" {
 		a.modelName = m
-		a.contextWindow = compaction.ResolveContextWindow(m)
+		a.explicitContextWindow = false
+		a.contextWindow = ai.ResolveContextWindow(a.provider, "", m)
 	}
 }
 
@@ -198,6 +212,9 @@ func (a *AgentInstance) SetProvider(p ai.Provider) {
 	defer a.mu.Unlock()
 	if p != nil {
 		a.provider = p
+		if !a.explicitContextWindow && a.modelName != "" {
+			a.contextWindow = ai.ResolveContextWindow(p, "", a.modelName)
+		}
 	}
 }
 func (a *AgentInstance) GetSessionTree() *session.SessionTree { return a.sessionTree }
@@ -308,6 +325,7 @@ func (a *AgentInstance) SetStorage(s storage.Storage) {
 	a.mu.Unlock()
 	a.loadPersistedContextLedger()
 	a.loadPersistedWorkingSet()
+	a.loadPersistedAdaptiveEpoch()
 }
 
 func (a *AgentInstance) GetStorage() storage.Storage {
@@ -363,6 +381,8 @@ func (a *AgentInstance) SetSessionTree(st *session.SessionTree) {
 	a.sessionTree = st
 	a.contextLedger = compaction.NewContextLedger()
 	a.lastPersistedLedgerVer = -1
+	a.adaptiveEpoch = AdaptiveEpochState{}
+	a.adaptiveEpochAnchorID = ""
 	a.lastWSInitialized = false
 	a.lastWSEpoch = -1
 	a.lastWSAnchorID = ""
@@ -379,6 +399,7 @@ func (a *AgentInstance) SetSessionTree(st *session.SessionTree) {
 
 	a.loadPersistedContextLedger()
 	a.loadPersistedWorkingSet()
+	a.loadPersistedAdaptiveEpoch()
 }
 
 // GetContextLedger 返回当前会话 L1 ContextLedger 的只读拷贝。

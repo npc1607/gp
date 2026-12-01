@@ -252,7 +252,22 @@ func (t *searchContextTool) Execute(toolCtx *tools.ToolContext, rawArgs json.Raw
 			window = append(window, le.Message)
 			windowIndices = append(windowIndices, i)
 		}
-		maskedWindow, _, _, _, _ := ApplyEpochObservationMaskingWithOffset(window, obsEpoch, obsWindow, priorToolTurns)
+		var maskedWindow []ai.Message
+		t.agent.mu.RLock()
+		adaptiveEnabled := t.agent.adaptiveEpochEnabled
+		adaptiveState := t.agent.adaptiveEpoch
+		heavyTokens := t.agent.heavyTokens
+		heavyDigestTokens := t.agent.heavyDigestTokens
+		t.agent.mu.RUnlock()
+		if adaptiveEnabled {
+			maskedWindow = PreviewAdaptiveEpochMasking(window, priorToolTurns, adaptiveState, AdaptiveEpochConfig{
+				MinRecentToolTurns: obsWindow,
+				HeavyTokens:        heavyTokens,
+				HeavyDigestTokens:  heavyDigestTokens,
+			})
+		} else {
+			maskedWindow, _, _, _, _ = ApplyEpochObservationMaskingWithOffset(window, obsEpoch, obsWindow, priorToolTurns)
+		}
 		statusByID, _ = classifyBranchEntries(branchEntries, linearEntries, windowIndices, maskedWindow, anchorID)
 	}
 
