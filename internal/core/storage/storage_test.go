@@ -171,3 +171,93 @@ func TestMemoryStorage_Concurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryStorage_QuotaMetricsCRUDAndDelta(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+
+	first := &storage.QuotaMetric{
+		Provider:    "qoder",
+		Model:       "gmodel_latest",
+		Trigger:     "startup",
+		SessionID:   "sess_1",
+		Source:      "https://openapi.qoder.sh/api/v2/quota/usage",
+		Unit:        "cr",
+		Used:        1800,
+		Total:       3000,
+		Remaining:   1200,
+		BucketsJSON: `[{"Name":"套餐内 Credits","Kind":"plan","Used":1800,"Total":3000,"Remaining":1200}]`,
+	}
+	if err := store.RecordQuotaMetric(ctx, first); err != nil {
+		t.Fatalf("RecordQuotaMetric(first) error = %v", err)
+	}
+	if first.ID == 0 || first.DeltaUsed != 0 {
+		t.Fatalf("unexpected first metric: %+v", first)
+	}
+
+	second := &storage.QuotaMetric{
+		Provider:  "qoder",
+		Model:     "gmodel_latest",
+		Trigger:   "turn_end",
+		SessionID: "sess_1",
+		TurnIndex: 1,
+		Unit:      "cr",
+		Used:      1846,
+		Total:     3000,
+		Remaining: 1154,
+	}
+	if err := store.RecordQuotaMetric(ctx, second); err != nil {
+		t.Fatalf("RecordQuotaMetric(second) error = %v", err)
+	}
+	if second.DeltaUsed != 46 {
+		t.Fatalf("expected DeltaUsed=46, got %v", second.DeltaUsed)
+	}
+
+	// Pool switch from personal ("") to org shared pool ("org") should reset DeltaUsed to 0
+	switched := &storage.QuotaMetric{
+		Provider:  "qoder",
+		Model:     "gmodel_latest",
+		Trigger:   "turn_end",
+		SessionID: "sess_2",
+		TurnIndex: 1,
+		Label:     "org",
+		Unit:      "cr",
+		Used:      20,
+		Total:     11000,
+		Remaining: 10980,
+	}
+	if err := store.RecordQuotaMetric(ctx, switched); err != nil {
+		t.Fatalf("RecordQuotaMetric(switched) error = %v", err)
+	}
+	if switched.DeltaUsed != 0 {
+		t.Fatalf("expected DeltaUsed=0 on pool switch, got %v", switched.DeltaUsed)
+	}
+
+	orgNext := &storage.QuotaMetric{
+		Provider:  "qoder",
+		Model:     "gmodel_latest",
+		Trigger:   "manual_usage",
+		SessionID: "sess_2",
+		TurnIndex: 1,
+		Label:     "org",
+		Unit:      "cr",
+		Used:      35,
+		Total:     11000,
+		Remaining: 10965,
+	}
+	if err := store.RecordQuotaMetric(ctx, orgNext); err != nil {
+		t.Fatalf("RecordQuotaMetric(orgNext) error = %v", err)
+	}
+	if orgNext.DeltaUsed != 15 {
+		t.Fatalf("expected DeltaUsed=15 in org pool, got %v", orgNext.DeltaUsed)
+	}
+
+	sess1Rows, err := store.ListQuotaMetrics("qoder", "sess_1", 10)
+	if err != nil || len(sess1Rows) != 2 {
+		t.Fatalf("ListQuotaMetrics(sess_1) got %d err=%v, want 2", len(sess1Rows), err)
+	}
+	if sess1Rows[0].TurnIndex != 1 || sess1Rows[0].DeltaUsed != 46 {
+		t.Fatalf("unexpected newest sess_1 row: %+v", sess1Rows[0])
+	}
+}

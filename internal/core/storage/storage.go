@@ -95,6 +95,33 @@ type ContextMetricStore interface {
 	GetContextMetricTotals(sessionID string) (ContextMetricTotals, error)
 }
 
+// QuotaMetric 记录账号/厂商配额的时间序列快照，用于调试分析单轮扣费与分桶切换
+type QuotaMetric struct {
+	ID          int64     `json:"id,omitempty"`
+	Provider    string    `json:"provider"`
+	Model       string    `json:"model,omitempty"`
+	Trigger     string    `json:"trigger"`
+	SessionID   string    `json:"session_id,omitempty"`
+	TurnIndex   int       `json:"turn_index,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	Label       string    `json:"label,omitempty"`
+	Unit        string    `json:"unit,omitempty"`
+	Used        float64   `json:"used"`
+	Total       float64   `json:"total"`
+	Remaining   float64   `json:"remaining"`
+	Unlimited   bool      `json:"unlimited"`
+	DeltaUsed   float64   `json:"delta_used"`
+	BucketsJSON string    `json:"buckets_json,omitempty"`
+	FetchedAt   time.Time `json:"fetched_at"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// QuotaMetricStore 可选账号/厂商配额快照持久化接口
+type QuotaMetricStore interface {
+	RecordQuotaMetric(ctx context.Context, m *QuotaMetric) error
+	ListQuotaMetrics(provider, sessionID string, limit int) ([]QuotaMetric, error)
+}
+
 // Storage 存储抽象接口
 type Storage interface {
 	Commit(ctx context.Context, fn func(tx Transaction) error) error

@@ -402,3 +402,81 @@ func TestEpochObservationMasking_MonotonicAcrossCompactionAndGiantSingleTool(t *
 		t.Fatalf("expected advance to Epoch 2 after 14 more post-compaction tool turns, got ep=%d pos=%d fb=%d folded=%d", ep3, pos3, fb3, folded3)
 	}
 }
+
+func TestAgent_RecordQuotaSnapshotPersistsAndLogs(t *testing.T) {
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "agent_quota_metrics.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	ag := NewAgent("quota-agent", "orchestrator", &metricsCaptureProvider{}, "gmodel_latest", tools.NewRegistry())
+	ag.SetStorage(store)
+	st, err := session.NewSessionTree("sess_quota_test", store)
+	if err != nil {
+		t.Fatalf("NewSessionTree() error = %v", err)
+	}
+	ag.SetSessionTree(st)
+
+	ctx := context.Background()
+	snap1 := &ai.QuotaSnapshot{
+		Provider:  "qoder",
+		Source:    "https://openapi.qoder.sh/api/v2/quota/usage",
+		Unit:      "cr",
+		Used:      1800,
+		Total:     3000,
+		Remaining: 1200,
+		Buckets: []ai.QuotaBucket{
+			{Name: "套餐内 Credits", Kind: "plan", Used: 1800, Total: 3000, Remaining: 1200, Available: true},
+			{Name: "组织共享池", Kind: "shared", Used: 0, Total: 11000, Remaining: 11000, Available: true},
+		},
+	}
+	snap2 := &ai.QuotaSnapshot{
+		Provider:  "qoder",
+		Source:    "https://openapi.qoder.sh/api/v2/quota/usage",
+		Unit:      "cr",
+		Used:      1846,
+		Total:     3000,
+		Remaining: 1154,
+		Buckets: []ai.QuotaBucket{
+			{Name: "套餐内 Credits", Kind: "plan", Used: 1846, Total: 3000, Remaining: 1154, Available: true},
+			{Name: "组织共享池", Kind: "shared", Used: 0, Total: 11000, Remaining: 11000, Available: true},
+		},
+	}
+
+	m1 := ag.RecordQuotaSnapshot(ctx, "startup", 0, snap1)
+	m2 := ag.RecordQuotaSnapshot(ctx, "turn_end", 1, snap2)
+	if m1 == nil || m2 == nil {
+		t.Fatalf("expected non-nil recorded metrics, got m1=%v m2=%v", m1, m2)
+	}
+	if m1.DeltaUsed != 0 || m2.DeltaUsed != 46 {
+		t.Fatalf("unexpected delta_used: m1=%v m2=%v", m1.DeltaUsed, m2.DeltaUsed)
+	}
+
+	rows, err := store.ListQuotaMetrics("qoder", "sess_quota_test", 10)
+	if err != nil {
+		t.Fatalf("ListQuotaMetrics() error = %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 quota_snapshots rows, got %d", len(rows))
+	}
+	newest := rows[0]
+	if newest.Trigger != "turn_end" || newest.TurnIndex != 1 || newest.Model != "gmodel_latest" || newest.Used != 1846 || newest.DeltaUsed != 46 {
+		t.Fatalf("unexpected newest quota_snapshot row: %+v", newest)
+	}
+	if !strings.Contains(newest.BucketsJSON, `"Kind":"shared"`) {
+		t.Fatalf("expected serialized buckets_json to contain shared pool bucket, got %s", newest.BucketsJSON)
+	}
+
+	logOutput := logBuf.String()
+	for _, want := range []string{"[quota_metrics]", "provider=qoder", "trigger=turn_end", "turn_index=1", "delta_used=46", "bucket_count=2"} {
+		if !strings.Contains(logOutput, want) {
+			t.Fatalf("expected structured log to contain %q, got:\n%s", want, logOutput)
+		}
+	}
+}

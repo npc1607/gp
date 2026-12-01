@@ -16,6 +16,8 @@ import (
 )
 
 var _ storage.Storage = (*SqliteStorage)(nil)
+var _ storage.ContextMetricStore = (*SqliteStorage)(nil)
+var _ storage.QuotaMetricStore = (*SqliteStorage)(nil)
 
 // SqliteStorage 纯 Go SQLite 存储后端，支持 WAL 模式与原子事务
 type SqliteStorage struct {
@@ -131,6 +133,28 @@ func (s *SqliteStorage) initSchema() error {
 		created_at TEXT NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_context_metrics_session ON context_metrics(session_id, id);
+
+	CREATE TABLE IF NOT EXISTS quota_snapshots (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		provider TEXT NOT NULL,
+		model TEXT NOT NULL DEFAULT '',
+		trigger TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
+		turn_index INTEGER NOT NULL DEFAULT 0,
+		source TEXT NOT NULL DEFAULT '',
+		label TEXT NOT NULL DEFAULT '',
+		unit TEXT NOT NULL DEFAULT '',
+		used REAL NOT NULL DEFAULT 0,
+		total REAL NOT NULL DEFAULT 0,
+		remaining REAL NOT NULL DEFAULT 0,
+		unlimited INTEGER NOT NULL DEFAULT 0,
+		delta_used REAL NOT NULL DEFAULT 0,
+		buckets_json TEXT NOT NULL DEFAULT '[]',
+		fetched_at TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_quota_snapshots_provider_id ON quota_snapshots(provider, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_quota_snapshots_session_id ON quota_snapshots(session_id, id DESC);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -146,12 +170,12 @@ func (s *SqliteStorage) ensureContextMetricsColumns() error {
 	existing := make(map[string]struct{})
 	for rows.Next() {
 		var (
-			cid      int
-			name     string
-			ctype    string
-			notnull  int
-			dflt     sql.NullString
-			pk       int
+			cid     int
+			name    string
+			ctype   string
+			notnull int
+			dflt    sql.NullString
+			pk      int
 		)
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
 			_ = rows.Close()
@@ -667,4 +691,141 @@ func (s *SqliteStorage) GetContextMetricTotals(sessionID string) (storage.Contex
 		return storage.ContextMetricTotals{}, fmt.Errorf("query context_metrics totals failed: %w", err)
 	}
 	return totals, nil
+}
+
+// RecordQuotaMetric 追加一条账号/厂商配额时间序列快照并自动计算同池消耗增量
+func (s *SqliteStorage) RecordQuotaMetric(ctx context.Context, m *storage.QuotaMetric) error {
+	if s.isClosed() {
+		return fmt.Errorf("storage closed")
+	}
+	if m == nil || m.Provider == "" {
+		return fmt.Errorf("quota metric Provider cannot be empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now()
+	createdAt := m.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	fetchedAt := m.FetchedAt
+	if fetchedAt.IsZero() {
+		fetchedAt = createdAt
+	}
+	bucketsJSON := m.BucketsJSON
+	if bucketsJSON == "" {
+		bucketsJSON = "[]"
+	}
+	unlimitedInt := 0
+	if m.Unlimited {
+		unlimitedInt = 1
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var (
+		prevLabel string
+		prevUnit  string
+		prevUsed  float64
+		deltaUsed float64
+	)
+	prevErr := s.db.QueryRowContext(ctx, `
+		SELECT label, unit, used
+		FROM quota_snapshots
+		WHERE provider = ?
+		ORDER BY id DESC
+		LIMIT 1`,
+		m.Provider,
+	).Scan(&prevLabel, &prevUnit, &prevUsed)
+	if prevErr == nil && prevLabel == m.Label && prevUnit == m.Unit {
+		deltaUsed = m.Used - prevUsed
+	}
+
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO quota_snapshots (
+			provider, model, trigger, session_id, turn_index, source, label, unit,
+			used, total, remaining, unlimited, delta_used, buckets_json, fetched_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.Provider, m.Model, m.Trigger, m.SessionID, m.TurnIndex, m.Source, m.Label, m.Unit,
+		m.Used, m.Total, m.Remaining, unlimitedInt, deltaUsed, bucketsJSON,
+		fetchedAt.Format(time.RFC3339Nano), createdAt.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return fmt.Errorf("insert quota_snapshot failed: %w", err)
+	}
+	if id, idErr := res.LastInsertId(); idErr == nil {
+		m.ID = id
+	}
+	m.DeltaUsed = deltaUsed
+	m.BucketsJSON = bucketsJSON
+	m.FetchedAt = fetchedAt
+	m.CreatedAt = createdAt
+	return nil
+}
+
+// ListQuotaMetrics 按最近插入倒序返回配额时间序列快照（支持按 provider/sessionID 过滤）
+func (s *SqliteStorage) ListQuotaMetrics(provider, sessionID string, limit int) ([]storage.QuotaMetric, error) {
+	if s.isClosed() {
+		return nil, fmt.Errorf("storage closed")
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	if provider != "" {
+		clauses = append(clauses, "provider = ?")
+		args = append(args, provider)
+	}
+	if sessionID != "" {
+		clauses = append(clauses, "session_id = ?")
+		args = append(args, sessionID)
+	}
+
+	query := `
+		SELECT id, provider, model, trigger, session_id, turn_index, source, label, unit,
+			used, total, remaining, unlimited, delta_used, buckets_json, fetched_at, created_at
+		FROM quota_snapshots`
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query quota_snapshots failed: %w", err)
+	}
+	defer rows.Close()
+
+	var out []storage.QuotaMetric
+	for rows.Next() {
+		var (
+			item         storage.QuotaMetric
+			unlimitedInt int
+			fetchedAt    string
+			createdAt    string
+		)
+		if err := rows.Scan(
+			&item.ID, &item.Provider, &item.Model, &item.Trigger, &item.SessionID, &item.TurnIndex,
+			&item.Source, &item.Label, &item.Unit, &item.Used, &item.Total, &item.Remaining,
+			&unlimitedInt, &item.DeltaUsed, &item.BucketsJSON, &fetchedAt, &createdAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan quota_snapshot failed: %w", err)
+		}
+		item.Unlimited = unlimitedInt != 0
+		if t, err := time.Parse(time.RFC3339Nano, fetchedAt); err == nil {
+			item.FetchedAt = t
+		}
+		if t, err := time.Parse(time.RFC3339Nano, createdAt); err == nil {
+			item.CreatedAt = t
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }

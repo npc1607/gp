@@ -10,6 +10,8 @@ import (
 )
 
 var _ Storage = (*MemoryStorage)(nil)
+var _ ContextMetricStore = (*MemoryStorage)(nil)
+var _ QuotaMetricStore = (*MemoryStorage)(nil)
 
 // MemoryStorage 纯内存存储实现，用于单测与轻量子 Agent
 type MemoryStorage struct {
@@ -19,7 +21,9 @@ type MemoryStorage struct {
 	documents      map[string]map[string]*Document // session_id -> doc_key -> document
 	checkpoints    map[string]*TaskCheckpoint      // task_id -> checkpoint
 	contextMetrics map[string][]ContextMetric      // session_id -> ordered metrics
+	quotaMetrics   []QuotaMetric                   // append-only quota snapshots
 	nextMetricID   int64
+	nextQuotaID    int64
 	closed         bool
 }
 
@@ -411,4 +415,72 @@ func (m *MemoryStorage) GetContextMetricTotals(sessionID string) (ContextMetricT
 		totals.TotalRestoreCalls += item.RestoreCalls
 	}
 	return totals, nil
+}
+
+// RecordQuotaMetric 追加一条账号/厂商配额时间序列快照并自动计算同池消耗增量
+func (m *MemoryStorage) RecordQuotaMetric(ctx context.Context, metric *QuotaMetric) error {
+	if metric == nil || metric.Provider == "" {
+		return fmt.Errorf("quota metric Provider cannot be empty")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return fmt.Errorf("storage closed")
+	}
+
+	m.nextQuotaID++
+	cp := *metric
+	cp.ID = m.nextQuotaID
+	if cp.BucketsJSON == "" {
+		cp.BucketsJSON = "[]"
+	}
+	now := time.Now()
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = now
+	}
+	if cp.FetchedAt.IsZero() {
+		cp.FetchedAt = cp.CreatedAt
+	}
+	cp.DeltaUsed = 0
+	for i := len(m.quotaMetrics) - 1; i >= 0; i-- {
+		prev := m.quotaMetrics[i]
+		if prev.Provider != cp.Provider {
+			continue
+		}
+		if prev.Label == cp.Label && prev.Unit == cp.Unit {
+			cp.DeltaUsed = cp.Used - prev.Used
+		}
+		break
+	}
+
+	m.quotaMetrics = append(m.quotaMetrics, cp)
+	*metric = cp
+	return nil
+}
+
+// ListQuotaMetrics 按最近插入倒序返回配额时间序列快照（支持按 provider/sessionID 过滤）
+func (m *MemoryStorage) ListQuotaMetrics(provider, sessionID string, limit int) ([]QuotaMetric, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return nil, fmt.Errorf("storage closed")
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	var out []QuotaMetric
+	for i := len(m.quotaMetrics) - 1; i >= 0 && len(out) < limit; i-- {
+		item := m.quotaMetrics[i]
+		if provider != "" && item.Provider != provider {
+			continue
+		}
+		if sessionID != "" && item.SessionID != sessionID {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }

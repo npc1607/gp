@@ -606,3 +606,123 @@ func TestSqliteStorage_MigratesLegacyContextMetricsSchema(t *testing.T) {
 		t.Fatalf("unexpected totals: %+v", totals)
 	}
 }
+
+func TestSqliteStorage_QuotaMetricsCRUDAndDelta(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "quota_metrics.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	ctx := context.Background()
+	rowsToInsert := []*storage.QuotaMetric{
+		{
+			Provider:    "qoder",
+			Model:       "gmodel_latest",
+			Trigger:     "startup",
+			SessionID:   "sess_q1",
+			Source:      "https://openapi.qoder.sh/api/v2/quota/usage",
+			Unit:        "cr",
+			Used:        1800,
+			Total:       3000,
+			Remaining:   1200,
+			BucketsJSON: `[{"Name":"套餐内 Credits","Kind":"plan","Used":1800,"Total":3000,"Remaining":1200}]`,
+		},
+		{
+			Provider:  "qoder",
+			Model:     "gmodel_latest",
+			Trigger:   "turn_end",
+			SessionID: "sess_q1",
+			TurnIndex: 1,
+			Unit:      "cr",
+			Used:      1846,
+			Total:     3000,
+			Remaining: 1154,
+		},
+		{
+			Provider:  "anthropic",
+			Model:     "claude-sonnet-4",
+			Trigger:   "provider_switch",
+			SessionID: "sess_q1",
+			TurnIndex: 1,
+			Unit:      "usd",
+			Used:      1.25,
+			Total:     10.0,
+			Remaining: 8.75,
+		},
+		{
+			Provider:  "qoder",
+			Model:     "gmodel_latest",
+			Trigger:   "turn_end",
+			SessionID: "sess_q2",
+			TurnIndex: 1,
+			Label:     "org",
+			Unit:      "cr",
+			Used:      12,
+			Total:     11000,
+			Remaining: 10988,
+		},
+		{
+			Provider:  "qoder",
+			Model:     "gmodel_latest",
+			Trigger:   "manual_usage",
+			SessionID: "sess_q2",
+			TurnIndex: 2,
+			Label:     "org",
+			Unit:      "cr",
+			Used:      27,
+			Total:     11000,
+			Remaining: 10973,
+		},
+	}
+
+	for i, m := range rowsToInsert {
+		if err := store.RecordQuotaMetric(ctx, m); err != nil {
+			t.Fatalf("RecordQuotaMetric[%d] error = %v", i, err)
+		}
+		if m.ID == 0 {
+			t.Fatalf("expected non-zero ID for row[%d]", i)
+		}
+	}
+
+	if rowsToInsert[0].DeltaUsed != 0 {
+		t.Fatalf("row[0] DeltaUsed = %v, want 0", rowsToInsert[0].DeltaUsed)
+	}
+	if rowsToInsert[1].DeltaUsed != 46 {
+		t.Fatalf("row[1] DeltaUsed = %v, want 46", rowsToInsert[1].DeltaUsed)
+	}
+	// Interleaved anthropic provider must not corrupt qoder's delta calculation, and personal->org switch resets delta to 0
+	if rowsToInsert[2].DeltaUsed != 0 || rowsToInsert[3].DeltaUsed != 0 {
+		t.Fatalf("unexpected delta on provider/pool switch: row2=%v row3=%v", rowsToInsert[2].DeltaUsed, rowsToInsert[3].DeltaUsed)
+	}
+	if rowsToInsert[4].DeltaUsed != 15 {
+		t.Fatalf("row[4] DeltaUsed = %v, want 15", rowsToInsert[4].DeltaUsed)
+	}
+
+	qoderAll, err := store.ListQuotaMetrics("qoder", "", 10)
+	if err != nil || len(qoderAll) != 4 {
+		t.Fatalf("ListQuotaMetrics(qoder, all) got %d err=%v, want 4", len(qoderAll), err)
+	}
+	if qoderAll[0].Trigger != "manual_usage" || qoderAll[0].Label != "org" || qoderAll[0].DeltaUsed != 15 {
+		t.Fatalf("unexpected newest qoder row: %+v", qoderAll[0])
+	}
+
+	sessQ1All, err := store.ListQuotaMetrics("", "sess_q1", 10)
+	if err != nil || len(sessQ1All) != 3 {
+		t.Fatalf("ListQuotaMetrics(all, sess_q1) got %d err=%v, want 3", len(sessQ1All), err)
+	}
+
+	limited, err := store.ListQuotaMetrics("", "", 2)
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("ListQuotaMetrics(limit=2) got %d err=%v, want 2", len(limited), err)
+	}
+
+	// Account-level quota_snapshots must survive DeleteSession
+	if err := store.DeleteSession("sess_q1"); err != nil {
+		t.Fatalf("DeleteSession error = %v", err)
+	}
+	afterDel, err := store.ListQuotaMetrics("qoder", "sess_q1", 10)
+	if err != nil || len(afterDel) != 2 {
+		t.Fatalf("expected account quota snapshots preserved after DeleteSession, got %d err=%v", len(afterDel), err)
+	}
+}
