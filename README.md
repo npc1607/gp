@@ -45,7 +45,7 @@
 ### 4. 协程级子 Agent 与多生态扩展
 - **轻量并发派发与拓扑可视化**：主 Agent（`root`）通过 `subagent` 工具以 Goroutine 并发派生只读侦察或执行角色子 Agent，支持 `Tab` / `Shift+Tab` 切换视角及 `Ctrl+G` 开关 **DAG 任务拓扑侧栏**；内置 `Governor` 限流与共享 `Blackboard`。
 - **Durable 持久韧性**：SQLite WAL + `SessionTree`（支持工具参数清洗与断链自愈）+ Task Checkpoint 原子落盘，中断后可执行 `gp resume` 断点续跑。
-- **多 Provider 与统一外部能力包生态**：内置 OpenAI / DeepSeek、Anthropic 原生（`/v1/messages` + `cache_control` 断点 + Thinking Signature 回放）以及 `plugins/qoder`（自动鉴权轮换、多区域 Credits 配额查询与缓存字段映射）；支持按 `(provider, model)` 独立记忆与自适应归一化思考深度，及结合线上 `/models`、`auth_models` 与 Provider Catalog 的动态 `ContextWindow` 解析；内置 `internal/extensions` 统一外部能力包系统（`extension.yaml` 驱动 `CLI` / `HTTP` / `OpenAPI` / `Script` / `MCP` / `Builtin` 多协议适配器、`ext_discover` / `ext_describe` 混合语义发现、破坏性操作确认）、`plugins/askuser`、`plugins/websearch` 联网搜索、Skills 渐进披露与纯 Go 嵌入式 JavaScript（Goja）扩展工具。
+- **多 Provider 与统一外部能力包生态**：内置 OpenAI / DeepSeek、Anthropic 原生（`/v1/messages` + `cache_control` 断点 + Thinking Signature 回放）以及 `plugins/qoder`（自动鉴权轮换、多区域 Credits 配额查询与缓存字段映射）；支持按 `(provider, model)` 独立记忆与自适应归一化思考深度，及结合线上 `/models`、`auth_models` 与 Provider Catalog 的动态 `ContextWindow` 解析；内置 `internal/extensions` 统一外部能力包系统（`extension.yaml` 驱动 `CLI` / `HTTP` / `OpenAPI` / `Script` / `MCP` / `Builtin` 多协议适配器、`ext_discover` / `ext_describe` / `ext_call` 静态元工具渐进发现与调用、破坏性操作确认）、`plugins/askuser`、`plugins/websearch` 联网搜索、Skills 渐进披露与纯 Go 嵌入式 JavaScript（Goja）扩展工具。
 
 ---
 
@@ -110,6 +110,53 @@
 ├── plugins/                      # askuser 交互问卷、qoder 多域鉴权/配额查询与 websearch 联网搜索扩展
 └── docs/                         # 架构设计、外部工具接入规范、DTOC、线上 Cache/E4-Apex 观测与 g0 设计文档
 ```
+
+---
+
+## 外部工具统一接入协议（`gp.ext/v1`）
+
+`gp` 默认以统一的 **Extension 能力包** 取代“纯文本 `SKILL.md` + 重型常驻 `MCP Server`”双轨方式，兼顾零代码快速接入与 Prompt Cache 前缀稳定（详见完整规范 [GP外部工具统一接入规范(Extension-Spec).md](docs/GP外部工具统一接入规范(Extension-Spec).md)）：
+
+- **Cache-Safe 三阶段渐进式披露**：`req.Tools` 固定只注册 `ext_discover`（按意图检索）、`ext_describe`（按需展开参数 Schema 与 `GUIDE.md`）与 `ext_call`（执行动作）3 个静态元工具；外部扩展增减不修改工具定义列表，不破坏前缀缓存。
+- **能力包目录与 5 级发现优先级（低 → 高就近覆盖）**：
+  - 目录形式：`<ext-name>/extension.yaml`（可选配 `GUIDE.md` 与 `scripts/`）；
+  - 扫描路径：`~/.agents/extensions` → `~/.gp/extensions` → `settings.json` `extension_dirs` → `<repo>/.agents/extensions` → `<repo>/.gp/extensions`；同时在 `extension_mode: "unified"`（默认）下自动桥接旧版 `skills/` 与 `mcp.json`。
+- **多协议适配器与安全治理**：
+  - 支持 `guide`、`cli`、`script`（stdin/stdout JSON）、`http`、`openapi`、`mcp`（`stdio` / `streamable_http` 懒加载与 `idle_ttl` 自动回收）及内置 Go 扩展（如 `plugins/websearch`）；
+  - 内置动作级风险分级（`read` / `write` / `destructive`）、`subagent_policy` 子 Agent 权限收敛（默认 `read_only`）、无明文密钥引用（`env://` / `auth://` / `cmd://`，输出自动脱敏）、`/ext test` 连通探测与输出防污染截断预算。
+
+最小 `extension.yaml` 示例（例如 `<repo>/.gp/extensions/service-check/extension.yaml`）：
+
+```yaml
+api_version: gp.ext/v1
+name: service-check
+description: 查询测试环境服务健康状态与最近报错日志
+use_when: 需要探测服务存活或查看接口错误摘要时
+guide: GUIDE.md
+
+governance:
+  default_risk: read
+  subagent_policy: read_only
+  timeout: 15s
+
+auth:
+  type: bearer
+  token_ref: env://SERVICE_API_TOKEN
+
+adapter:
+  type: http
+  base_url: https://api.example.internal
+
+actions:
+  - name: health
+    description: 查询指定服务健康状态
+    risk: read
+    method: GET
+    path: /v1/health
+    query_params: [service]
+```
+
+> 可在 TUI 中通过 `/ext` 交互式管理启停、热重载与连通测试，或在 `settings.json` 中通过 `extension_mode`（`"unified"` / `"legacy"`）、`extension_dirs`、`disabled_extensions`、`extension_allow_destructive` 控制加载与安全策略。
 
 ---
 
