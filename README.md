@@ -20,7 +20,7 @@
   - **路径 A（Epoch 冻结 `<working_set>` 主动注入与显著片段提取）**：对已被 `Compact()` 截断或被 Epoch 掩码的工具历史进行跨跳召回，按 `(epochID, compactionAnchorID)` 冻结并持久化快照（`SchemaVersion=2`），自动剥离飞书网关注入的外壳；活跃查询遇到超大工作集候选时仅对展示正文提取 `~420` tokens 查询显著片段（保留原稠密向量供 MMR 去重）；短会话保持零额外注入与零构建开销。
   - **路径 B（只读回查工具组）**：`NewAgent` 自动挂载 `search_context`（全分支混合图检索定位 `entry_id` 预览）、`recall_entries`（按 `entry_id` 精确取回无损原文）与 `restore_observation`（按 `call_id` 分页恢复被折叠工具输出）。
 - **可观测性与 SQLite 兼容迁移**
-  - 每轮记录 `context_metrics`（含 `strategy_mode`、`epoch_id`、`ledger_hash`、`working_set_tokens`、`retrieval_build_ms`、`graph_matched_entities`、`cache_read_tokens`、`recall_calls` / `restore_calls` / `search_calls` 等），支持旧版 `gp.db` 启动时幂等 `ALTER TABLE` 升级。
+  - 每轮记录 `context_metrics`（含 `strategy_mode`、`epoch_id`、`ledger_hash`、`working_set_tokens`、`retrieval_build_ms`、`graph_matched_entities`、`cache_read_tokens`、`recall_calls` / `restore_calls` / `search_calls` 等）与 `quota_snapshots`（配额分桶及单轮增量快照），通过 `PromptContributor` 统一静态系统前缀注入顺序保护前缀缓存，支持旧版 `gp.db` 启动时幂等 `ALTER TABLE` 升级。
 
 ### 2. AGP 网关与安全策略守卫（`gp serve` / `rpc`）
 - **AGP（Agent Gateway Protocol）JSONL 协议**（`internal/agp` + `internal/modes/rpc`）
@@ -37,15 +37,15 @@
   - **Tool Group 折叠**：连续工具调用收敛为摘要行，支持鼠标左键点击任意摘要行/工具行逐层展开，或使用 `Ctrl+O` 全局切换。
   - **关键操作常驻（`AlwaysShowTools`）**：`edit`、`write`、`subagent` 默认以独立圆角透明框（`╭╮╰╯`）常驻展示。
   - **Thinking 与错误去重**：推理过程折叠为单行摘要（`Ctrl+T` 或点击展开）；连续重复错误自动合并。
-- **代码 Diff 与 Markdown 增强**
-  - 宽屏下 `edit` 与 `diff` 代码块支持并排双栏 Diff（`old │ new` + 行号 + `┃` 变更条），窄屏（`< 72` 列）自动回退统一 Diff；围栏代码块附带语言分割线与 `#rrggbb` 颜色圆点预览；Bash 命令词法高亮。
-- **模块化编辑器与状态栏（`pi-zentui`）**
-  - 支持 `opencode` / `rail` / `minimalist` 三套实时布局预设、Working Line 顶边框动画、Starship Footer（目录、Git 分支与脏状态、Go 版本、上下文占用与 Token/耗时统计）、`Vim` 编辑模式（`/vim`）、`InputBus` 运行中入队/挤压合并，以及 `KeymapRegistry` 统一快捷键管理。
+- **代码 Diff、Markdown 图表与公式渲染**
+  - 宽屏下 `edit` 与 `diff` 代码块支持并排双栏 Diff（`old │ new` + 行号 + `┃` 变更条），窄屏（`< 72` 列）自动回退统一 Diff；原生渲染 **Mermaid 图表**（`flowchart`/`graph`、`sequenceDiagram`、`mindmap`、`stateDiagram-v2`、`pie`）、**LaTeX 2D 数学公式**（`$...$` / `$$...$$` / `math` 代码块）与 GitHub Callouts；围栏代码块附带语言分割线与 `#rrggbb` 颜色圆点预览；Bash 命令词法高亮。
+- **模块化编辑器、拖选复制与配额状态栏（`pi-zentui`）**
+  - 支持 `opencode` / `rail` / `minimalist` 三套实时布局预设、Working Line 顶边框动画、Starship Footer（目录、Git 分支与脏状态、Go 版本、Credits 配额与可注册上下文指标）、`/usage` 配额分桶卡片、全屏鼠标拖选自动复制 Toast（支持 `/mouse off` 切回终端原生选区）、`Vim` 编辑模式（`/vim`）、`InputBus` 运行中入队/挤压合并，以及 `KeymapRegistry` 统一快捷键管理。
 
 ### 4. 协程级子 Agent 与多生态扩展
 - **轻量并发派发与拓扑可视化**：主 Agent（`root`）通过 `subagent` 工具以 Goroutine 并发派生只读侦察或执行角色子 Agent，支持 `Tab` / `Shift+Tab` 切换视角及 `Ctrl+G` 开关 **DAG 任务拓扑侧栏**；内置 `Governor` 限流与共享 `Blackboard`。
 - **Durable 持久韧性**：SQLite WAL + `SessionTree`（支持工具参数清洗与断链自愈）+ Task Checkpoint 原子落盘，中断后可执行 `gp resume` 断点续跑。
-- **多 Provider 与插件拓展**：内置 OpenAI / DeepSeek、Anthropic 原生（`/v1/messages` + `cache_control` 断点 + Thinking Signature 回放）以及 `plugins/qoder`（自动鉴权轮换与缓存字段映射）；支持插件化思考深度归一化及结合线上 `/models`、`auth_models` 与 Provider Catalog 的动态 `ContextWindow` 解析；内置 `plugins/askuser`、stdio MCP Server、Skills 渐进披露与纯 Go 嵌入式 JavaScript（Goja）扩展工具。
+- **多 Provider 与统一外部能力包生态**：内置 OpenAI / DeepSeek、Anthropic 原生（`/v1/messages` + `cache_control` 断点 + Thinking Signature 回放）以及 `plugins/qoder`（自动鉴权轮换、多区域 Credits 配额查询与缓存字段映射）；支持按 `(provider, model)` 独立记忆与自适应归一化思考深度，及结合线上 `/models`、`auth_models` 与 Provider Catalog 的动态 `ContextWindow` 解析；内置 `internal/extensions` 统一外部能力包系统（`extension.yaml` 驱动 `CLI` / `HTTP` / `OpenAPI` / `Script` / `MCP` / `Builtin` 多协议适配器、`ext_discover` / `ext_describe` 混合语义发现、破坏性操作确认）、`plugins/askuser`、`plugins/websearch` 联网搜索、Skills 渐进披露与纯 Go 嵌入式 JavaScript（Goja）扩展工具。
 
 ---
 
@@ -68,7 +68,11 @@
 | `/models` / `/login` / `/logout` | 选择切换模型或管理 Provider 登录态 |
 | `/resume` | 浏览并恢复历史 SQLite 会话 |
 | `/compact [focus]` | 手动触发上下文两级压缩并更新 `ContextLedger` |
-| `/skills` / `/mcp` | 查看并管理当前加载的 Skills 与 MCP Server 状态 |
+| `/skills` / `/mcp` / `/ext` | 查看并管理当前加载的 Skills、MCP Server 与统一外部工具能力包（支持启停/热重载/连通探测） |
+| `/usage` | 查看当前模型厂商配额分桶明细（个人包 / 组织共享池）与会话 Token 用量 |
+| `/statusline [list\|toggle\|on\|off\|reset] [id]` | 查看或开关底部状态栏已注册的系统内部上下文指标 |
+| `/copy [all]` | 复制最近一条助手回复（或全量对话）到剪贴板 |
+| `/mouse [on\|off]` | 开关 TUI 鼠标模式（关闭后可直接使用终端原生文本选区） |
 | `/zentui preset opencode\|rail\|minimalist` | 实时切换编辑器、用户消息与状态栏样式预设 |
 | `/tidy` / `/tidy turn` | 开关 Turn 自动折叠 / 手动切换最近一轮折叠 |
 | `/vim [on\|off]` | 开关输入框 Vim 键位模式 |
@@ -82,9 +86,9 @@
 .
 ├── cmd/gp/                       # CLI 主入口、模式路由与日志初始化
 ├── internal/
-│   ├── agent/                    # ReAct 循环、E4-Apex Epoch/重尾折叠、闭环校准、WorkingSet 注入与指标采集
+│   ├── agent/                    # ReAct 循环、E4-Apex、闭环校准、WorkingSet 注入、PromptContributor 与指标采集
 │   ├── agp/                      # Agent Gateway Protocol (AGP) JSONL 帧与策略协议定义
-│   ├── ai/                       # Provider 注册表、动态 ContextWindow 与 ThinkingProfile 解析
+│   ├── ai/                       # Provider 注册表、动态 ContextWindow 与按模型归一化 ThinkingProfile 解析
 │   │   └── providers/
 │   │       ├── anthropic/        # 原生 Anthropic /v1/messages 适配器 (含 cache_control 与 Thinking)
 │   │       └── openai/           # OpenAI / DeepSeek 兼容流式适配器 (含 cached_tokens 映射)
@@ -95,16 +99,16 @@
 │   │   ├── retrieval/            # 纯标准库混合检索引擎 (BM25 + Dense + PPR + ACT-R + MMR + 显著片段)
 │   │   ├── session/              # SessionTree 无损分支树与压缩锚点偏移计算
 │   │   ├── settings/             # 层叠配置 (~/.gp/settings.json & <cwd>/.gp/settings.json)
-│   │   ├── storage/sqlite/       # 内存与 SQLite WAL 存储引擎及 context_metrics 迁移
+│   │   ├── storage/sqlite/       # 内存与 SQLite WAL 存储引擎、context_metrics 与 quota_snapshots
 │   │   └── task/                 # 任务所有权树与 Checkpoint 断点续跑状态机
-│   ├── extensions/js/            # Goja 嵌入式 JS 扩展工具引擎
+│   ├── extensions/               # 统一外部能力包注册中心、多协议适配器 (CLI/HTTP/OpenAPI/Script/MCP/Builtin) 与 Goja JS 引擎
 │   ├── mcp/                      # stdio MCP 客户端与工具桥接
 │   ├── modes/                    # interactive (TUI) / print (-p) / rpc (AGP serve) / subagent 装配
 │   ├── scheduler/                # Governor 并发限流、Blackboard 黑板与 Task DAG 调度
 │   ├── tools/builtin/            # read / write / edit / bash / subagent / ask_peer 内置工具
-│   └── tui/                      # pi-tidy + pi-zentui 渲染引擎、Vim 状态与 KeymapRegistry
-├── plugins/                      # askuser 交互问卷与 qoder 多域鉴权推理插件
-└── docs/                         # 架构设计、DTOC 防污染及线上 Cache 观测记录文档
+│   └── tui/                      # pi-tidy + pi-zentui 渲染引擎、Mermaid/LaTeX、Vim 与 /usage 配额卡片
+├── plugins/                      # askuser 交互问卷、qoder 多域鉴权/配额查询与 websearch 联网搜索扩展
+└── docs/                         # 架构设计、外部工具接入规范、DTOC、线上 Cache/E4-Apex 观测与 g0 设计文档
 ```
 
 ---
@@ -170,6 +174,6 @@ export GP_DEBUG=1
 - `-model`：指定模型标识（默认由配置文件决定，缺省为 `antigravity/gemini-4-argon`）
 - `-tools`：逗号分隔的工具白名单（如 `-tools read,bash,subagent`）
 - `-db`：指定 SQLite 状态库路径（默认 `~/.gp/gp.db`）
-- `-mode`：运行模式（`interactive`、`print`、`rpc`、`resume`）
+- `-mode`：运行模式（`interactive`、`print`、`json`、`rpc`、`resume`）
 - `-listen`：`--mode rpc` 下的监听地址；`gp serve` 子命令支持 `--listen` / `--db` / `--model` / `--tools`
 - `-debug`：开启详细调试日志到 `./logs/gp-debug-*.log`
